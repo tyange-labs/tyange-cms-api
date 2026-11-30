@@ -1,7 +1,7 @@
 use poem::http::StatusCode;
-use poem_openapi::{payload::Json, Object, OpenApi};
+use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
 use poketry::{
-    find_team, find_team_by_ids, pokedex, recommend_fixes, recommend_slots, team_score,
+    evolutions, find_team, find_team_by_ids, pokedex, recommend_fixes, recommend_slots, team_score,
     team_weakness, weak_spot, Pokemon,
 };
 
@@ -77,6 +77,46 @@ pub struct FixItem {
     pub swaps: Vec<SwapItem>,
 }
 
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct PokedexData {
+    pub pokemon: Vec<PokemonItem>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct EvolutionItem {
+    pub species_id: u32,
+    pub name: String,
+    pub in_dex: bool,
+    pub evolves_to: Vec<EvolutionItem>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct EvolutionsData {
+    pub chains: Vec<EvolutionItem>,
+}
+
+#[derive(OaiApiResponse)]
+pub enum PokedexResponse {
+    #[oai(status = 200)]
+    Ok(
+        Json<ApiResponse<PokedexData>>,
+        #[oai(header = "Cache-Control")] String,
+    ),
+}
+
+#[derive(OaiApiResponse)]
+pub enum EvolutionsResponse {
+    #[oai(status = 200)]
+    Ok(
+        Json<ApiResponse<EvolutionsData>>,
+        #[oai(header = "Cache-Control")] String,
+    ),
+}
+
+const REFERENCE_CACHE: &str = "public, max-age=86400";
 const DEFAULT_LIMIT: u32 = 10;
 const MAX_LIMIT: u32 = 50;
 const MAX_TEAM: usize = 6;
@@ -123,6 +163,17 @@ impl From<&poketry::Pokemon> for PokemonItem {
     }
 }
 
+impl From<&poketry::EvolutionNode> for EvolutionItem {
+    fn from(n: &poketry::EvolutionNode) -> Self {
+        EvolutionItem {
+            species_id: n.species_id,
+            name: n.name.clone(),
+            in_dex: n.in_dex,
+            evolves_to: n.evolves_to.iter().map(Into::into).collect(),
+        }
+    }
+}
+
 impl From<&poketry::Weakness> for WeaknessRow {
     fn from(w: &poketry::Weakness) -> Self {
         WeaknessRow {
@@ -148,6 +199,34 @@ pub struct PoketryApi;
 
 #[OpenApi]
 impl PoketryApi {
+    #[oai(path = "/poketry/pokedex", method = "get")]
+    async fn pokedex(&self) -> PokedexResponse {
+        PokedexResponse::Ok(
+            Json(ApiResponse {
+                status: true,
+                data: Some(PokedexData {
+                    pokemon: pokedex().iter().map(Into::into).collect(),
+                }),
+                message: None,
+            }),
+            REFERENCE_CACHE.to_string(),
+        )
+    }
+
+    #[oai(path = "/poketry/evolutions", method = "get")]
+    async fn evolutions(&self) -> EvolutionsResponse {
+        EvolutionsResponse::Ok(
+            Json(ApiResponse {
+                status: true,
+                data: Some(EvolutionsData {
+                    chains: evolutions().iter().map(Into::into).collect(),
+                }),
+                message: None,
+            }),
+            REFERENCE_CACHE.to_string(),
+        )
+    }
+
     #[oai(path = "/poketry/analyze", method = "post")]
     async fn analyze(
         &self,

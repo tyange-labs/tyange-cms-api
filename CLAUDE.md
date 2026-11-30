@@ -50,7 +50,8 @@ Rust + Poem 프레임워크. cargo 사용.
 남은 일 전체는 `grep -rn "TODO(" poketry/src src/poketry_api.rs`로 볼 수 있다. `todo!()`가 붙은 TODO가 지금 단계이고,
 한 줄짜리 `TODO(R번호)`는 백로그 표시다. 커밋 나누는 법·설명 방식은 Claude 메모리에도 있다.
 
-**지금 단계**: 단계 TODO(A~E)·백로그 R1~R7·선택 과제가 모두 끝났다. 다음 큰 일은 프론트(tyange-cms 또는 별도 GUI)에서 이 API를 쓰는 것.
+**지금 단계**: 단계 TODO(A~E)·백로그 R1~R7·선택 과제가 모두 끝났다. 다음 큰 일은 GUI — 새 저장소 `poketry-web`(Vite + Vue 3.5 + TS + Tailwind 4, 정적, `poketry.tyange.com`)이 이 API를 부른다(2026-11, 사용자 결정: Vue, WASM 아니라 API 호출, PokeAPI 스프라이트 `sprites/pokemon/{id}.png` — 도감 id 중 10301만 그림이 없다).
+  GUI용 참조 API(2026-11, `feat/poketry-reference-api`, Claude 작성): `GET /poketry/pokedex`(`{pokemon: [PokemonItem]}`)·`GET /poketry/evolutions`(`{chains: [EvolutionItem]}` — `EvolutionNode`와 같은 재귀 모양), 둘 다 `ApiResponse` 봉투 + `Cache-Control: public, max-age=86400`. CORS에 `https://poketry.tyange.com`·`http://localhost:5173`(Vite 기본)을 넣었다.
 
 **백로그** (위에서부터 권장. R1~R3(`recommend_slots` 정리·팀원 비교를 id로·C2 결과 개수 테스트)과 R7(쓰는 곳 없는 `recommend`·`Recommendation` 삭제)은 2026-11 사용자 요청으로 Claude가 끝냈다. R4(상성 계산을 타입 기준으로)는 ①~④ 사용자, ⑤⑥ Claude —
   바닥이 `multiplier_for(attack, &[Type])`·`weakness_of(&[Vec<Type>])`이고 `defense_multiplier`·`team_weakness`는 그 위의 얇은 함수, `recommend_slots`는 `Vec<Type>`만 다룬다(`virtual_mon` 삭제). 전후 출력이 6개 팀에서 같음을 확인).
