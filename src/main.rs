@@ -1,3 +1,4 @@
+mod blog_feed;
 mod book_info;
 mod db;
 mod gotolib_push;
@@ -194,6 +195,7 @@ async fn main() -> Result<(), std::io::Error> {
             .at("/api-docs/openapi.json", api_spec)
             .at("/posts/search-with-tags", get(get_posts_with_tags))
             .at("/tags", get(get_count_with_tags))
+            .at("/blog/rss.xml", get(blog_feed::blog_rss))
             .at(
                 "/images/upload",
                 post(upload_image)

@@ -384,6 +384,11 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
   `is_success()`(2xx 전체)로 일반화 — `return_run_info`에 따라 204/201이 갈릴 수 있어서.
   `TYANGE_BLOG_REDEPLOY_TOKEN`은 이제 GitHub PAT가 아니라 해당 저장소의 Actions 실행 권한을
   가진 Forgejo API 토큰이어야 한다.
+- **블로그 RSS를 cms-api로 (2026-11-30, `feat/blog-rss`)**: tyange-blog가 "정적 HTML + 브라우저에서 CMS를 다시 받기"로 바뀌면서(재빌드 없이 글이 바로 보이게,
+  Lightsail에 Node를 띄우지 않으려고 — 사용자 결정) 빌드 때만 만들어지던 RSS를 여기로 옮겼다. `src/blog_feed.rs`, `GET /blog/rss.xml`(plain poem, 인증 없음, 5분 캐시 헤더).
+  서버 nginx가 `blog.tyange.com/rss.xml`을 이 경로로 넘긴다. draft와 숨김 태그(`BLOG_HIDDEN_TAGS` = tyange-blog `HIDDEN_TAGS`와 같게 유지) 글을 빼고 최근 50개,
+  `pubDate`는 `published_at` 날짜의 한국 시각 자정. 본문은 싣지 않는다(옛 블로그 RSS도 `/posts`에 본문이 없어 비어 있었다). 블로그 브라우저가 CMS를 직접 부르므로
+  CORS의 `https://blog.tyange.com`을 빼면 블로그가 빌드 때 내용으로 굳는다. 참고: 공개 `GET /post/:id`는 draft도 돌려준다(블로그는 클라이언트에서 거른다).
 - **블로그 자동 재배포 제거 (2026-11-27, 사용자 결정)** — Forgejo 서버를 내리면서 글 저장·수정·삭제 때
   tyange-blog 워크플로를 실행하던 `src/blog_redeploy.rs`와 호출부·테스트를 모두 걷어냈다. 블로그는
   tyange-blog를 직접 배포(푸시 또는 수동 실행)해야 반영된다. GitHub secrets `TYANGE_BLOG_REDEPLOY_*`는
