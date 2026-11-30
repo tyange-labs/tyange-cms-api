@@ -52,6 +52,9 @@ Rust + Poem 프레임워크. cargo 사용.
 
 **지금 단계**: 단계 TODO(A~E)·백로그 R1~R7·선택 과제가 모두 끝났다. 다음 큰 일은 GUI — 새 저장소 `poketry-web`(Vite + Vue 3.5 + TS + Tailwind 4, 정적, `poketry.tyange.com`)이 이 API를 부른다(2026-11, 사용자 결정: Vue, WASM 아니라 API 호출, PokeAPI 스프라이트 `sprites/pokemon/{id}.png` — 도감 id 중 10301만 그림이 없다).
   GUI용 참조 API(2026-11, `feat/poketry-reference-api`, Claude 작성): `GET /poketry/pokedex`(`{pokemon: [PokemonItem]}`)·`GET /poketry/evolutions`(`{chains: [EvolutionItem]}` — `EvolutionNode`와 같은 재귀 모양), 둘 다 `ApiResponse` 봉투 + `Cache-Control: public, max-age=86400`. CORS에 `https://poketry.tyange.com`·`http://localhost:5173`(Vite 기본)을 넣었다.
+  **6마리 교체 추천은 팀원별로**(2026-11, `feat/poketry-swaps-by-member`, Claude 작성): `analyze` 응답에 `member_swaps: [{remove, swaps: [{add, spot_count, score, fills}]}]`를 더했다.
+  `fixes`(구멍 타입별)는 한 교체가 구멍 여럿을 메우면 묶음마다 같은 교체가 반복되고, 상위 `limit`개를 한 팀원이 다 차지해서 GUI가 이상해 보였다.
+  `member_swaps`는 빠지는 팀원마다 구멍이 **줄어드는** 교체만 `limit`개, `fills` = 원래 구멍 중 교체 뒤 사라지는 것, 팀원 순서는 각자 최선 교체(구멍 수 → 점수) 순. 계산은 cms-api `swaps_by_member`(poketry 라이브러리는 그대로). `fixes`는 하위 호환으로 남겼다.
 
 **백로그** (위에서부터 권장. R1~R3(`recommend_slots` 정리·팀원 비교를 id로·C2 결과 개수 테스트)과 R7(쓰는 곳 없는 `recommend`·`Recommendation` 삭제)은 2026-11 사용자 요청으로 Claude가 끝냈다. R4(상성 계산을 타입 기준으로)는 ①~④ 사용자, ⑤⑥ Claude —
   바닥이 `multiplier_for(attack, &[Type])`·`weakness_of(&[Vec<Type>])`이고 `defense_multiplier`·`team_weakness`는 그 위의 얇은 함수, `recommend_slots`는 `Vec<Type>`만 다룬다(`virtual_mon` 삭제). 전후 출력이 6개 팀에서 같음을 확인).

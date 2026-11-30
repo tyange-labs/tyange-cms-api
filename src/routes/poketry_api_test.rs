@@ -216,3 +216,43 @@ fn spec_describes_the_recursive_evolution_schema() {
         json!("#/components/schemas/EvolutionItem")
     );
 }
+
+#[tokio::test]
+async fn six_members_get_swaps_grouped_by_who_leaves() {
+    let team = json!(["메가니움", "리오르", "악비르", "전룡", "아쿠스타", "리자몽"]);
+    let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let spots: Vec<Value> = data["weak_spots"].as_array().unwrap().clone();
+    assert_eq!(spots, [json!("얼음"), json!("비행"), json!("페어리")]);
+
+    let members = data["member_swaps"].as_array().unwrap();
+    assert!(members.len() > 1, "{members:?}");
+    assert_eq!(members[0]["remove"]["name"], json!("리오르"));
+    let best = &members[0]["swaps"][0];
+    assert_eq!(best["spot_count"], json!(0));
+    assert_eq!(best["fills"], json!(["얼음", "비행", "페어리"]));
+
+    let mut seen = std::collections::HashSet::new();
+    let mut previous_best = (0, i64::MAX);
+    for m in members {
+        assert!(seen.insert(m["remove"]["id"].as_u64().unwrap()), "팀원이 두 번 나옴");
+        let swaps = m["swaps"].as_array().unwrap();
+        assert!(!swaps.is_empty() && swaps.len() <= 3);
+        let first = (swaps[0]["spot_count"].as_u64().unwrap(), swaps[0]["score"].as_i64().unwrap());
+        assert!(first.0 > previous_best.0 || (first.0 == previous_best.0 && first.1 <= previous_best.1));
+        previous_best = first;
+        for s in swaps {
+            let spot_count = s["spot_count"].as_u64().unwrap() as usize;
+            assert!(spot_count < spots.len());
+            let fills = s["fills"].as_array().unwrap();
+            assert!(!fills.is_empty() && fills.iter().all(|t| spots.contains(t)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn member_swaps_are_only_for_full_teams() {
+    let (_, body) = analyze(json!(["리자몽", "가디안"])).await;
+    assert_eq!(data(&body)["member_swaps"], json!([]));
+}
