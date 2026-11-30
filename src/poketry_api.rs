@@ -1,8 +1,8 @@
 use poem::http::StatusCode;
 use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
 use poketry::{
-    evolutions, find_team, find_team_by_ids, pokedex, recommend_fixes, recommend_slots, team_score,
-    team_weakness, weak_spot, Pokemon,
+    evolutions, find_team, find_team_by_ids, pokedex, recommend_fixes, recommend_slots,
+    recommend_swap, team_score, team_weakness, weak_spot, Pokemon, Type,
 };
 
 use crate::models::ApiResponse;
@@ -51,6 +51,7 @@ pub struct AnalyzeResponse {
     pub score: i32,
     pub plan: Option<SlotPlanItem>,
     pub fixes: Vec<FixItem>,
+    pub member_swaps: Vec<MemberSwapsItem>,
 }
 
 #[derive(Debug, Object)]
@@ -75,6 +76,24 @@ pub struct SlotItem {
 pub struct FixItem {
     pub weak_type: String,
     pub swaps: Vec<SwapItem>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct MemberSwapsItem {
+    pub remove: PokemonItem,
+    pub options: Vec<SwapOptionItem>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct SwapOptionItem {
+    pub types: Vec<String>,
+    pub pokemon: Vec<PokemonItem>,
+    pub spot_count: u32,
+    pub score: i32,
+    pub fills: Vec<String>,
+    pub opens: Vec<String>,
 }
 
 #[derive(Debug, Object)]
@@ -255,10 +274,14 @@ impl PoketryApi {
         let spots = weak_spot(&weakness);
         let score = team_score(&weakness);
 
-        let (mut plan, mut fixes) = if team.len() == MAX_TEAM {
-            (None, recommend_fixes(&team, pokedex()))
+        let (mut plan, mut fixes, member_swaps) = if team.len() == MAX_TEAM {
+            (
+                None,
+                recommend_fixes(&team, pokedex()),
+                swaps_by_member(&team, &spots, limit),
+            )
         } else {
-            (Some(recommend_slots(&team, pokedex())), Vec::new())
+            (Some(recommend_slots(&team, pokedex())), Vec::new(), Vec::new())
         };
         for slot in plan.iter_mut().flat_map(|p| p.slots.iter_mut()) {
             slot.picks.truncate(limit);
@@ -276,6 +299,7 @@ impl PoketryApi {
                 score,
                 plan: plan.map(Into::into),
                 fixes: fixes.into_iter().map(Into::into).collect(),
+                member_swaps,
             }),
             message: None,
         }))
@@ -300,4 +324,57 @@ fn check_no_duplicates(team: &[&Pokemon]) -> poem::Result<()> {
         }
     }
     Ok(())
+}
+
+/// 6마리 팀에서 팀원마다 "이 팀원을 빼고 무엇을 넣으면 구멍이 줄어드나"를 모은다.
+/// `recommend_fixes`는 구멍 타입별로 묶어서, 한 교체가 구멍 여럿을 메우면 같은 교체가 묶음마다 반복되고
+/// 상위 몇 개를 한 팀원이 다 차지한다. 여기서는 빠지는 팀원별로, 들어오는 포켓몬을 **타입 조합**으로 묶는다
+/// (상성 결과는 타입만으로 정해져서 같은 조합이면 구멍 수·점수·`fills`·`opens`가 같다).
+/// 조합은 좋은 순(구멍 수 → 점수)으로 `limit`개, 조합 안의 포켓몬은 잡기 쉬운 순으로 모두 싣는다.
+/// `fills`는 원래 구멍 중 사라지는 것, `opens`는 새로 생기는 것. 구멍이 줄지 않는 교체는 넣지 않는다.
+fn swaps_by_member(team: &[&Pokemon], spots: &[Type], limit: usize) -> Vec<MemberSwapsItem> {
+    let all = recommend_swap(team, pokedex());
+    let mut members: Vec<MemberSwapsItem> = Vec::new();
+    for (i, member) in team.iter().enumerate() {
+        let mut options: Vec<(Vec<Type>, SwapOptionItem)> = Vec::new();
+        for s in all
+            .iter()
+            .filter(|s| s.out.id == member.id && s.spot_count < spots.len())
+        {
+            let mut key = s.candidate.types();
+            key.sort_by_key(|t| *t as u8);
+            if let Some((_, option)) = options.iter_mut().find(|(k, _)| *k == key) {
+                option.pokemon.push(s.candidate.into());
+                continue;
+            }
+            if options.len() == limit {
+                continue;
+            }
+            let mut new_team = team.to_vec();
+            new_team[i] = s.candidate;
+            let after = weak_spot(&team_weakness(&new_team));
+            let names = |types: &mut dyn Iterator<Item = &Type>| -> Vec<String> {
+                types.map(|t| t.name().to_string()).collect()
+            };
+            options.push((
+                key.clone(),
+                SwapOptionItem {
+                    types: names(&mut key.iter()),
+                    pokemon: vec![s.candidate.into()],
+                    spot_count: s.spot_count as u32,
+                    score: s.score,
+                    fills: names(&mut spots.iter().filter(|t| !after.contains(t))),
+                    opens: names(&mut after.iter().filter(|t| !spots.contains(t))),
+                },
+            ));
+        }
+        if !options.is_empty() {
+            members.push(MemberSwapsItem {
+                remove: (*member).into(),
+                options: options.into_iter().map(|(_, o)| o).collect(),
+            });
+        }
+    }
+    members.sort_by_key(|m| (m.options[0].spot_count, -m.options[0].score));
+    members
 }

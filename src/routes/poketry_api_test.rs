@@ -216,3 +216,71 @@ fn spec_describes_the_recursive_evolution_schema() {
         json!("#/components/schemas/EvolutionItem")
     );
 }
+
+
+#[tokio::test]
+async fn member_swaps_are_only_for_full_teams() {
+    let (_, body) = analyze(json!(["리자몽", "가디안"])).await;
+    assert_eq!(data(&body)["member_swaps"], json!([]));
+}
+
+#[tokio::test]
+async fn six_members_get_type_combo_options_grouped_by_who_leaves() {
+    let team = json!(["메가니움", "리오르", "악비르", "전룡", "아쿠스타", "리자몽"]);
+    let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let spots: Vec<Value> = data["weak_spots"].as_array().unwrap().clone();
+    assert_eq!(spots, [json!("얼음"), json!("비행"), json!("페어리")]);
+
+    let members = data["member_swaps"].as_array().unwrap();
+    assert!(members.len() > 1, "{members:?}");
+    assert_eq!(members[0]["remove"]["name"], json!("리오르"));
+    let best = &members[0]["options"][0];
+    assert_eq!(best["types"], json!(["강철", "페어리"]));
+    assert_eq!(best["spot_count"], json!(0));
+    assert_eq!(best["fills"], json!(["얼음", "비행", "페어리"]));
+    let names: Vec<&str> = best["pokemon"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"어리짱") && names.contains(&"클레피"), "{names:?}");
+
+    let mut seen_members = std::collections::HashSet::new();
+    let mut previous_best = (0, i64::MAX);
+    for m in members {
+        assert!(seen_members.insert(m["remove"]["id"].as_u64().unwrap()), "팀원이 두 번 나옴");
+        let options = m["options"].as_array().unwrap();
+        assert!(!options.is_empty() && options.len() <= 3);
+        let first = (options[0]["spot_count"].as_u64().unwrap(), options[0]["score"].as_i64().unwrap());
+        assert!(first.0 > previous_best.0 || (first.0 == previous_best.0 && first.1 <= previous_best.1));
+        previous_best = first;
+
+        let mut seen_combos = std::collections::HashSet::new();
+        let mut previous = (0, i64::MAX);
+        for o in options {
+            assert!(seen_combos.insert(o["types"].to_string()), "같은 조합이 두 번 나옴");
+            let rank = (o["spot_count"].as_u64().unwrap(), o["score"].as_i64().unwrap());
+            assert!(rank.0 > previous.0 || (rank.0 == previous.0 && rank.1 <= previous.1));
+            previous = rank;
+
+            let spot_count = rank.0 as usize;
+            assert!(spot_count < spots.len());
+            let fills = o["fills"].as_array().unwrap();
+            let opens = o["opens"].as_array().unwrap();
+            assert!(!fills.is_empty() && fills.iter().all(|t| spots.contains(t)));
+            assert!(opens.iter().all(|t| !spots.contains(t)));
+            assert_eq!(spot_count, spots.len() - fills.len() + opens.len());
+
+            let mut combo: Vec<&Value> = o["types"].as_array().unwrap().iter().collect();
+            combo.sort_by_key(|t| t.to_string());
+            for p in o["pokemon"].as_array().unwrap() {
+                let mut types: Vec<&Value> = p["types"].as_array().unwrap().iter().collect();
+                types.sort_by_key(|t| t.to_string());
+                assert_eq!(types, combo, "{p}");
+            }
+        }
+    }
+}
