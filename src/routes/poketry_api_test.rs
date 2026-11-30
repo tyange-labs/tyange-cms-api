@@ -247,6 +247,9 @@ async fn six_members_get_swaps_grouped_by_who_leaves() {
             assert!(spot_count < spots.len());
             let fills = s["fills"].as_array().unwrap();
             assert!(!fills.is_empty() && fills.iter().all(|t| spots.contains(t)));
+            let opens = s["opens"].as_array().unwrap();
+            assert!(opens.iter().all(|t| !spots.contains(t)));
+            assert_eq!(spot_count, spots.len() - fills.len() + opens.len());
         }
     }
 }

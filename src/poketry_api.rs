@@ -92,6 +92,7 @@ pub struct MemberSwapItem {
     pub spot_count: u32,
     pub score: i32,
     pub fills: Vec<String>,
+    pub opens: Vec<String>,
 }
 
 #[derive(Debug, Object)]
@@ -327,7 +328,7 @@ fn check_no_duplicates(team: &[&Pokemon]) -> poem::Result<()> {
 /// 6마리 팀에서 팀원마다 "이 팀원을 빼고 누구를 넣으면 구멍이 줄어드나"를 모은다.
 /// `recommend_fixes`는 구멍 타입별로 묶어서, 한 교체가 구멍 여럿을 메우면 같은 교체가 묶음마다 반복되고
 /// 상위 몇 개를 한 팀원이 다 차지한다. 여기서는 빠지는 팀원별로 `limit`개씩 고르고,
-/// 교체마다 원래 구멍 중 사라지는 것(`fills`)을 붙인다. 구멍이 줄지 않는 교체는 넣지 않는다.
+/// 교체마다 원래 구멍 중 사라지는 것(`fills`)과 새로 생기는 것(`opens`)을 붙인다. 구멍이 줄지 않는 교체는 넣지 않는다.
 fn swaps_by_member(team: &[&Pokemon], spots: &[Type], limit: usize) -> Vec<MemberSwapsItem> {
     let all = recommend_swap(team, pokedex());
     let mut members: Vec<MemberSwapsItem> = Vec::new();
@@ -347,6 +348,11 @@ fn swaps_by_member(team: &[&Pokemon], spots: &[Type], limit: usize) -> Vec<Membe
                     fills: spots
                         .iter()
                         .filter(|t| !after.contains(t))
+                        .map(|t| t.name().to_string())
+                        .collect(),
+                    opens: after
+                        .iter()
+                        .filter(|t| !spots.contains(t))
                         .map(|t| t.name().to_string())
                         .collect(),
                 }
