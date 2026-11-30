@@ -152,3 +152,67 @@ async fn limit_out_of_range_is_rejected() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "limit {limit}");
     }
 }
+
+async fn get(path: &str) -> (StatusCode, Option<String>, Value) {
+    let cli = TestClient::new(OpenApiService::new(PoketryApi, "test", "1.0"));
+    let resp = cli.get(path).send().await;
+    let status = resp.0.status();
+    let cache = resp
+        .0
+        .headers()
+        .get("cache-control")
+        .map(|v| v.to_str().unwrap().to_string());
+    let body = resp.0.into_body().into_string().await.unwrap();
+    (status, cache, data(&body))
+}
+
+#[tokio::test]
+async fn pokedex_lists_every_pokemon_with_a_long_cache() {
+    let (status, cache, data) = get("/poketry/pokedex").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("public, max-age=86400"));
+
+    let pokemon = data["pokemon"].as_array().unwrap();
+    assert_eq!(pokemon.len(), poketry::pokedex().len());
+    let charizard = pokemon.iter().find(|p| p["id"] == json!(6)).unwrap();
+    assert_eq!(charizard["species_id"], json!(6));
+    assert_eq!(charizard["name"], json!("리자몽"));
+    assert_eq!(charizard["types"], json!(["불꽃", "비행"]));
+    assert!(charizard["capture_rate"].is_u64());
+    let mega_x = pokemon.iter().find(|p| p["id"] == json!(10034)).unwrap();
+    assert_eq!(mega_x["species_id"], json!(6));
+}
+
+#[tokio::test]
+async fn evolutions_are_nested_trees_with_a_long_cache() {
+    let (status, cache, data) = get("/poketry/evolutions").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("public, max-age=86400"));
+
+    let chains = data["chains"].as_array().unwrap();
+    assert_eq!(chains.len(), poketry::evolutions().len());
+    let charmander = chains.iter().find(|c| c["species_id"] == json!(4)).unwrap();
+    assert_eq!(charmander["in_dex"], json!(true));
+    assert_eq!(charmander["evolves_to"][0]["species_id"], json!(5));
+    assert_eq!(charmander["evolves_to"][0]["evolves_to"][0]["species_id"], json!(6));
+    assert_eq!(
+        charmander["evolves_to"][0]["evolves_to"][0]["evolves_to"],
+        json!([])
+    );
+    let eevee = chains.iter().find(|c| c["species_id"] == json!(133)).unwrap();
+    assert_eq!(eevee["evolves_to"].as_array().unwrap().len(), 8);
+}
+
+#[test]
+fn spec_describes_the_recursive_evolution_schema() {
+    let spec: Value =
+        serde_json::from_str(&OpenApiService::new(PoketryApi, "test", "1.0").spec()).unwrap();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/poketry/pokedex"));
+    assert!(paths.contains_key("/poketry/evolutions"));
+    let item = &spec["components"]["schemas"]["EvolutionItem"];
+    assert_eq!(
+        item["properties"]["evolves_to"]["items"]["$ref"],
+        json!("#/components/schemas/EvolutionItem")
+    );
+}

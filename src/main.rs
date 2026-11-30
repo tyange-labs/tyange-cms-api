@@ -341,6 +341,8 @@ async fn main() -> Result<(), std::io::Error> {
             // Origin 헤더를 붙이므로 허용 목록에 없으면 거부된다.
             .allow_origin("https://gotolib.tyange.com")
             .allow_origin("http://localhost:5199")
+            .allow_origin("https://poketry.tyange.com")
+            .allow_origin("http://localhost:5173")
             .allow_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
             .allow_credentials(true)
             .allow_headers(vec!["authorization", "content-type", "accept"]),
