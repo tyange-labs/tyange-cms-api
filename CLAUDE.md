@@ -45,6 +45,23 @@ Rust + Poem 프레임워크. cargo 사용.
 - 프레임워크 비의존: poketry는 poem/poem-openapi에 의존하지 않는다(serde만). API 응답 모양(`Object` DTO)은
   cms-api `src/poketry_api.rs`가 정한다.
 
+### 공격 커버리지·추천 기술 (2026-12, F단계)
+
+방어(약점)만 있던 분석에 공격 쪽을 더한다. 목표는 "도감 전체를 상대로 어떤 기술 4개를 들고 가면 효과적으로 칠 수 있는 상대가 가장 많은가".
+상대 팀을 입력받지 않고 **도감을 상대 분포로 본다**(`defenders()`: 도감의 타입 조합마다 마릿수를 무게로). 나중에 무게만 바꿔 끼우면 상대 타입 선택·사용률 같은 분포를 쓸 수 있다.
+LLM은 이 계산 위에서 역할·후보 판단에만 쓸 계획이라, 먼저 계산부터 만든다(LLM 연동은 이 단계 뒤).
+
+- **데이터**(Claude 작성): `poketry/moves.json` — `cargo run -p poketry-fetch`가 `pokemon.json`·`evolutions.json`과 함께 다시 만든다.
+  Z-A(`legends-za`)에서 배우는 기술 337개(`moves`: 타입·분류·위력·명중·PP·기술머신 번호)와 포켓몬 457마리의 습득 목록(`learnsets`: `move`, 레벨업 `level`, 기술머신 `machine`).
+  습득 방법이 레벨업·기술머신이 아닌 기술은 뺀다. **변화기의 위력은 `null`이 아니라 `0`일 때도 있다**(하바네로엑기스). 기술머신 번호는 PokeAPI `machine` 항목의 아이템 이름(`TM29`)이고, 어디서 얻는지는 PokeAPI에 없다.
+  읽는 쪽 `poketry/src/moves.rs`(`moves()`·`find_move`·`learnset`·`learnable`)도 Claude 작성, 테스트 5개.
+- **뼈대**(Claude 작성): `poketry/src/offense.rs` — `Defender`·`Coverage` 구조체, `defenders()`(구현됨), 아래 4개 함수 시그니처와 `#[ignore]` 테스트 8개.
+- **핵심 4단계는 사용자가 쓴다**(`todo!()` + `TODO(F1~F4)`, 2026-12 사용자 결정 — 학습용). 각 TODO가 단계·함정·확인 방법을 적어 둔다.
+  F1 `best_multiplier`(기술들 중 가장 큰 배율) → F2 `coverage_of`(2배 이상으로 치는 무게의 합) → F3 `candidates`(고를 만한 후보 추리기, 기준은 직접 정함) → F4 `recommend_moves`(욕심쟁이로 커버리지가 가장 늘어나는 기술을 하나씩).
+  한 단계를 끝낼 때마다 그 테스트의 `#[ignore]`를 지우고 `cargo test -p poketry offense`. 막히면 Claude는 정답 대신 힌트·리뷰만 준다.
+  뼈대 검증: 정답 구현(임시)으로 8개 테스트가 모두 통과함을 확인한 뒤 뼈대로 되돌렸다.
+- **다음**(F4가 끝나면, Claude): `analyze` 응답에 공격 커버리지·포켓몬별 추천 기술 4개를 싣는다(DTO는 Claude). 그 뒤 웹 화면, 그다음 LLM(로컬 소형 모델로 후보 안에서 고르기 + 서버 검증) 순서.
+
 ### poketry 이어서 하기 (세션이 바뀌면 여기부터)
 
 남은 일 전체는 `grep -rn "TODO(" poketry/src src/poketry_api.rs`로 볼 수 있다. `todo!()`가 붙은 TODO가 지금 단계이고,
