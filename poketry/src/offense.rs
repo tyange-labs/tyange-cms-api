@@ -40,7 +40,20 @@ pub fn defenders() -> Vec<Defender> {
 //   확인: 아래 f1 테스트에서 #[ignore] 줄을 지우고 `cargo test -p poketry offense::tests::f1`.
 #[allow(unused_variables)]
 pub fn best_multiplier(moves: &[&Move], defender: &[Type]) -> f32 {
-    todo!()
+    let mut best: f32 = 0.0;
+    for m in moves {
+        if m.class == DamageClass::Status || m.power.is_none() || m.power == Some(0) {
+            continue;
+        }
+
+        let multiplier = multiplier_for(m.kind, defender);
+
+        if &best < &multiplier {
+            best = multiplier;
+        }
+    }
+
+    best
 }
 
 // TODO(F2): coverage_of — 이 기술들로 방어 쪽 목록(defenders())을 얼마나 효과적으로 칠 수 있는지 센다.
