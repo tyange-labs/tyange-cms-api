@@ -278,7 +278,7 @@ impl PoketryApi {
             (
                 None,
                 recommend_fixes(&team, pokedex()),
-                swaps_by_member(&team, &spots, limit),
+                swaps_by_member(&team, &spots, score, limit),
             )
         } else {
             (Some(recommend_slots(&team, pokedex())), Vec::new(), Vec::new())
@@ -331,15 +331,30 @@ fn check_no_duplicates(team: &[&Pokemon]) -> poem::Result<()> {
 /// 상위 몇 개를 한 팀원이 다 차지한다. 여기서는 빠지는 팀원별로, 들어오는 포켓몬을 **타입 조합**으로 묶는다
 /// (상성 결과는 타입만으로 정해져서 같은 조합이면 구멍 수·점수·`fills`·`opens`가 같다).
 /// 조합은 좋은 순(구멍 수 → 점수)으로 `limit`개, 조합 안의 포켓몬은 잡기 쉬운 순으로 모두 싣는다.
-/// `fills`는 원래 구멍 중 사라지는 것, `opens`는 새로 생기는 것. 구멍이 줄지 않는 교체는 넣지 않는다.
-fn swaps_by_member(team: &[&Pokemon], spots: &[Type], limit: usize) -> Vec<MemberSwapsItem> {
+/// `fills`는 원래 구멍 중 사라지는 것, `opens`는 새로 생기는 것.
+/// 구멍이 줄어드는 교체가 하나라도 있으면 그것만 넣는다. 하나도 없으면(구멍이 아예 없을 때 포함) 구멍은 늘리지 않으면서
+/// 점수가 오르는 교체를 넣는다 — 이때는 `fills`가 비고, 점수(`score`)로 좋고 나쁨을 가른다.
+fn swaps_by_member(
+    team: &[&Pokemon],
+    spots: &[Type],
+    score: i32,
+    limit: usize,
+) -> Vec<MemberSwapsItem> {
     let all = recommend_swap(team, pokedex());
+    let fills_spots = all.iter().any(|s| s.spot_count < spots.len());
+    let worth = |s: &poketry::Swap| {
+        if fills_spots {
+            s.spot_count < spots.len()
+        } else {
+            s.spot_count <= spots.len() && s.score > score
+        }
+    };
     let mut members: Vec<MemberSwapsItem> = Vec::new();
     for (i, member) in team.iter().enumerate() {
         let mut options: Vec<(Vec<Type>, SwapOptionItem)> = Vec::new();
         for s in all
             .iter()
-            .filter(|s| s.out.id == member.id && s.spot_count < spots.len())
+            .filter(|s| s.out.id == member.id && worth(s))
         {
             let mut key = s.candidate.types();
             key.sort_by_key(|t| *t as u8);

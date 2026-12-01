@@ -55,6 +55,7 @@ Rust + Poem 프레임워크. cargo 사용.
   **6마리 교체 추천은 팀원별로**(2026-11, `feat/poketry-swaps-by-member`, Claude 작성): `analyze` 응답에 `member_swaps: [{remove, options: [{types, pokemon, spot_count, score, fills, opens}]}]`를 더했다.
   `fixes`(구멍 타입별)는 한 교체가 구멍 여럿을 메우면 묶음마다 같은 교체가 반복되고, 상위 `limit`개를 한 팀원이 다 차지해서 GUI가 이상해 보였다.
   `member_swaps`는 빠지는 팀원마다 구멍이 **줄어드는** 교체를 들어오는 포켓몬의 **타입 조합**으로 묶어(상성은 타입만으로 정해져 같은 조합이면 결과가 같다 — 강철/페어리·페어리/강철도 같은 조합) 좋은 순으로 `limit`개, 조합 안 `pokemon`은 포획률 순으로 전부, `fills` = 원래 구멍 중 교체 뒤 사라지는 것, `opens` = 교체로 새로 생기는 구멍(`spot_count = 원래 − fills + opens`), 팀원 순서는 각자 최선 교체(구멍 수 → 점수) 순. 계산은 cms-api `swaps_by_member`(poketry 라이브러리는 그대로). `fixes`는 하위 호환으로 남겼다.
+  **점수로 고르는 교체**(2026-12, 사용자 요청, `feat/poketry-score-swaps`, Claude 작성): 구멍이 줄어드는 교체가 팀 전체에 하나도 없으면(구멍이 아예 없을 때 포함) `member_swaps`에 구멍은 늘리지 않으면서 **점수가 오르는** 교체를 담는다(`fills`는 빈다). 구멍이 줄어드는 교체가 있으면 예전처럼 그것만 담는다. `swaps_by_member`가 현재 점수를 받는다.
 
 **백로그** (위에서부터 권장. R1~R3(`recommend_slots` 정리·팀원 비교를 id로·C2 결과 개수 테스트)과 R7(쓰는 곳 없는 `recommend`·`Recommendation` 삭제)은 2026-11 사용자 요청으로 Claude가 끝냈다. R4(상성 계산을 타입 기준으로)는 ①~④ 사용자, ⑤⑥ Claude —
   바닥이 `multiplier_for(attack, &[Type])`·`weakness_of(&[Vec<Type>])`이고 `defense_multiplier`·`team_weakness`는 그 위의 얇은 함수, `recommend_slots`는 `Vec<Type>`만 다룬다(`virtual_mon` 삭제). 전후 출력이 6개 팀에서 같음을 확인).

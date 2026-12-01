@@ -225,6 +225,32 @@ async fn member_swaps_are_only_for_full_teams() {
 }
 
 #[tokio::test]
+async fn a_team_without_weak_spots_still_gets_swaps_that_raise_the_score() {
+    let team = json!(["메가니움", "악비르", "입치트", "전룡", "아쿠스타", "리자몽"]);
+    let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    assert_eq!(data["weak_spots"], json!([]));
+    let score = data["score"].as_i64().unwrap();
+
+    let members = data["member_swaps"].as_array().unwrap();
+    assert!(!members.is_empty(), "구멍이 없어도 점수가 오르는 교체는 있다");
+    let mut previous = i64::MAX;
+    for m in members {
+        let options = m["options"].as_array().unwrap();
+        assert!(!options.is_empty() && options.len() <= 3);
+        for o in options {
+            assert_eq!(o["spot_count"], json!(0), "구멍을 늘리면 안 된다: {o:?}");
+            assert!(o["score"].as_i64().unwrap() > score, "점수가 오르는 교체만: {o:?}");
+            assert_eq!(o["fills"], json!([]));
+        }
+        let best = options[0]["score"].as_i64().unwrap();
+        assert!(best <= previous, "팀원 순서는 각자 최선 점수 순");
+        previous = best;
+    }
+}
+
+#[tokio::test]
 async fn six_members_get_type_combo_options_grouped_by_who_leaves() {
     let team = json!(["메가니움", "리오르", "악비르", "전룡", "아쿠스타", "리자몽"]);
     let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
