@@ -1,4 +1,4 @@
-//! PokeAPI 에서 레전드 Z-A 도감(본편 + DLC)을 받아 poketry 의 데이터 파일 두 개를 만듭니다.
+//! PokeAPI 에서 레전드 Z-A 도감(본편 + DLC)을 받아 poketry 의 데이터 파일 세 개를 만듭니다.
 //! (예전 `scripts/fetch_pokedex.py` 를 Rust 로 옮긴 것 — 저장소에 Python 을 두지 않으려고)
 //!
 //! 실행 (cms-api 루트에서): `cargo run -p poketry-fetch [캐시_폴더]`
@@ -11,6 +11,9 @@
 //!   `name` 은 표시용입니다. 도감의 종은 모두 정확히 한 계통에 들어갑니다.
 //!   도감에 없는 진화 전·후 단계도 `in_dex: false` 로 넣습니다(화면에 계통을 통째로 보여주려고).
 //!   메가진화는 진화 단계가 아니라 그 종의 폼이라 나무에 넣지 않습니다(도감에서 같은 `species_id` 로 찾기).
+//! - `poketry/moves.json`: 레전드 Z-A(`legends-za`)에서 배우는 기술. `moves` 는 기술 정보(타입·분류·위력·명중·PP·기술머신 번호),
+//!   `learnsets` 는 포켓몬(`pokemon_id`)마다 배우는 기술(`move`)과 방법(`level` 레벨업, `machine` 기술머신).
+//!   PokeAPI 에서 습득 방법이 레벨업·기술머신이 아닌 기술은 넣지 않고 개수만 알립니다.
 //! - 응답은 캐시 폴더(기본 `poketry/.pokeapi-cache`, git 제외)에 저장하고 다시 실행하면 재사용합니다.
 //!
 //! poketry 라이브러리와 달리 네트워크 의존성(reqwest·tokio)이 필요해서 별도 크레이트로 뒀습니다.
@@ -18,7 +21,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -27,6 +30,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const API: &str = "https://pokeapi.co/api/v2/";
 const DEXES: [&str; 2] = ["lumiose-city", "hyperspace"];
+const MOVE_VERSION_GROUP: &str = "legends-za";
 
 /// PokeAPI 에 한국어 이름이 없어 직접 지정하는 폼들.
 /// 모습·색만 다르고 타입이 같은 폼은 같은 이름을 주면 한 줄로 합쳐집니다.
@@ -150,6 +154,13 @@ fn id_from_url(url: &str) -> Result<u64> {
         .ok_or_else(|| format!("주소에서 번호를 못 찾았습니다: {url}").into())
 }
 
+/// 한 포켓몬이 한 기술을 배우는 방법. 레벨업이면 `level`, 기술머신이면 `machine`(둘 다 가능).
+#[derive(Debug, Clone, Default)]
+struct Learn {
+    level: Option<u64>,
+    machine: bool,
+}
+
 #[derive(Debug, Clone)]
 struct Entry {
     id: u64,
@@ -158,6 +169,7 @@ struct Entry {
     type1: &'static str,
     type2: Option<&'static str>,
     capture_rate: u64,
+    learn: BTreeMap<String, Learn>, // 기술 영문명 → 배우는 방법
 }
 
 impl Entry {
@@ -175,6 +187,7 @@ impl Entry {
             type2: types.get(1).map(|t| type_ko(t.1)).transpose()?,
             // 포획률은 종(species) 정보라서 메가 폼도 원래 종과 같은 값을 씁니다.
             capture_rate,
+            learn: learnset(pokemon)?,
         })
     }
 
@@ -238,6 +251,87 @@ fn chain_species(link: &Value, out: &mut Vec<String>) -> Result<()> {
         chain_species(next, out)?;
     }
     Ok(())
+}
+
+/// 포켓몬 응답에서 `MOVE_VERSION_GROUP` 에서 배우는 기술을 모읍니다.
+fn learnset(pokemon: &Value) -> Result<BTreeMap<String, Learn>> {
+    let mut learn: BTreeMap<String, Learn> = BTreeMap::new();
+    for m in arr_at(pokemon, "/moves")? {
+        let name = str_at(m, "/move/name")?;
+        for d in arr_at(m, "/version_group_details")? {
+            if str_at(d, "/version_group/name")? != MOVE_VERSION_GROUP {
+                continue;
+            }
+            let entry = learn.entry(name.to_string()).or_default();
+            match str_at(d, "/move_learn_method/name")? {
+                "level-up" => entry.level = Some(d["level_learned_at"].as_u64().unwrap_or(0)),
+                "machine" => entry.machine = true,
+                _ => {}
+            }
+        }
+    }
+    // 레벨업도 기술머신도 아닌 방법만 있던 기술은 뺍니다.
+    learn.retain(|_, l| l.level.is_some() || l.machine);
+    Ok(learn)
+}
+
+#[derive(Serialize)]
+struct MoveOut {
+    id: u64,
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    class: String,
+    power: Option<u64>,
+    accuracy: Option<u64>,
+    pp: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machine: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LearnOut {
+    #[serde(rename = "move")]
+    move_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    machine: bool,
+}
+
+#[derive(Serialize)]
+struct LearnsetOut {
+    pokemon_id: u64,
+    learn: Vec<LearnOut>,
+}
+
+/// 기술 하나의 정보. 기술머신이면 이 버전 그룹의 기술머신 번호(`TM29`)도 받습니다.
+async fn fetch_move(api: &Api, name: &str, missing: &mut Vec<String>) -> Result<MoveOut> {
+    let mv = api.get(&format!("move/{name}/")).await?;
+    let machine = match mv["machines"].as_array().and_then(|list| {
+        list.iter()
+            .find(|x| x.pointer("/version_group/name").and_then(Value::as_str) == Some(MOVE_VERSION_GROUP))
+    }) {
+        Some(x) => {
+            let url = str_at(x, "/machine/url")?;
+            let machine = api.get_url(url).await?;
+            Some(str_at(&machine, "/item/name")?.to_uppercase())
+        }
+        None => None,
+    };
+    Ok(MoveOut {
+        id: id_at(&mv, "/id")?,
+        name: ko(&mv["names"]).unwrap_or_else(|| {
+            missing.push(name.to_string());
+            name.to_string()
+        }),
+        kind: type_ko(str_at(&mv, "/type/name")?)?,
+        class: str_at(&mv, "/damage_class/name")?.to_string(),
+        power: mv["power"].as_u64(),
+        accuracy: mv["accuracy"].as_u64(),
+        pp: mv["pp"].as_u64().unwrap_or(0),
+        machine,
+    })
 }
 
 #[tokio::main]
@@ -365,6 +459,34 @@ async fn main() -> Result<()> {
         return Err(format!("진화 계통에 없는 도감 종이 있습니다: {uncovered:?}").into());
     }
 
+    // ── 3b. 기술 ──
+    let move_names: BTreeSet<&String> = unique.iter().flat_map(|e| e.learn.keys()).collect();
+    let mut moves: Vec<(String, MoveOut)> = Vec::new(); // (영문명, 정보)
+    for (i, name) in move_names.iter().enumerate() {
+        eprint!("\r기술 {}/{} {name:<24}", i + 1, move_names.len());
+        moves.push(((*name).clone(), fetch_move(&api, name, &mut missing).await?));
+    }
+    eprintln!();
+    moves.sort_by_key(|(_, m)| m.id);
+    let move_id: HashMap<&str, u64> = moves.iter().map(|(n, m)| (n.as_str(), m.id)).collect();
+    let learnsets: Vec<LearnsetOut> = unique
+        .iter()
+        .filter(|e| !e.learn.is_empty())
+        .map(|e| {
+            let mut learn: Vec<LearnOut> = e
+                .learn
+                .iter()
+                .map(|(name, l)| LearnOut {
+                    move_id: move_id[name.as_str()],
+                    level: l.level,
+                    machine: l.machine,
+                })
+                .collect();
+            learn.sort_by_key(|l| l.move_id);
+            LearnsetOut { pokemon_id: e.id, learn }
+        })
+        .collect();
+
     // ── 4. 저장 ──
     let pokedex_out = poketry_dir.join("pokemon.json");
     let lines: Vec<String> = unique.iter().map(|e| format!("  {}", e.to_line())).collect();
@@ -373,6 +495,19 @@ async fn main() -> Result<()> {
     let evo_out = poketry_dir.join("evolutions.json");
     std::fs::write(&evo_out, serde_json::to_string_pretty(&chains)? + "\n")?;
 
+    let one_line = |items: Vec<String>| items.iter().map(|l| format!("    {l}")).collect::<Vec<_>>().join(",\n");
+    let moves_out = poketry_dir.join("moves.json");
+    let move_lines: Vec<String> = moves.iter().map(|(_, m)| serde_json::to_string(m).unwrap()).collect();
+    let learn_lines: Vec<String> = learnsets.iter().map(|l| serde_json::to_string(l).unwrap()).collect();
+    std::fs::write(
+        &moves_out,
+        format!(
+            "{{\n  \"moves\": [\n{}\n  ],\n  \"learnsets\": [\n{}\n  ]\n}}\n",
+            one_line(move_lines),
+            one_line(learn_lines)
+        ),
+    )?;
+
     println!(
         "{}종, {}줄 → {}",
         species_names.len(),
@@ -380,6 +515,12 @@ async fn main() -> Result<()> {
         pokedex_out.canonicalize()?.display()
     );
     println!("진화 계통 {}개 → {}", chains.len(), evo_out.canonicalize()?.display());
+    println!(
+        "기술 {}개, 습득 목록 {}마리 → {}",
+        moves.len(),
+        learnsets.len(),
+        moves_out.canonicalize()?.display()
+    );
     if !missing.is_empty() {
         println!(
             "한국어 이름이 없어 대체한 항목 {}개: {}",

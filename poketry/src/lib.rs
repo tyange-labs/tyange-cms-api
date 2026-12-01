@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod evolution;
+pub mod moves;
 pub mod pokemon;
 pub mod types;
 
@@ -9,6 +10,7 @@ pub use analysis::{
     weakness_of,
 };
 pub use evolution::{EvolutionNode, chain_of, evolutions};
+pub use moves::{DamageClass, Learn, Move, find_move, learnable, learnset, moves};
 pub use pokemon::{
     Pokemon, UnknownPokemon, UnknownPokemonId, find, find_by_id, find_team, find_team_by_ids,
     pokedex,
