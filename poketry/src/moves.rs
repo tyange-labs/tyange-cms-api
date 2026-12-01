@@ -118,7 +118,12 @@ mod tests {
     fn 배우는_기술은_모두_기술_목록에_있다() {
         for p in pokedex() {
             for l in learnset(p.id) {
-                assert!(find_move(l.move_id).is_some(), "{} 의 기술 {} 가 없음", p.name, l.move_id);
+                assert!(
+                    find_move(l.move_id).is_some(),
+                    "{} 의 기술 {} 가 없음",
+                    p.name,
+                    l.move_id
+                );
             }
         }
     }
@@ -126,7 +131,11 @@ mod tests {
     #[test]
     fn 습득_목록의_포켓몬은_모두_도감에_있다() {
         for p in pokedex() {
-            assert!(!learnset(p.id).is_empty(), "{} 의 습득 목록이 비었음", p.name);
+            assert!(
+                !learnset(p.id).is_empty(),
+                "{} 의 습득 목록이 비었음",
+                p.name
+            );
         }
     }
 
@@ -134,7 +143,12 @@ mod tests {
     fn 변화기는_위력이_없거나_0이다() {
         for m in moves() {
             if m.class == DamageClass::Status {
-                assert!(matches!(m.power, None | Some(0)), "{} {:?}", m.name, m.power);
+                assert!(
+                    matches!(m.power, None | Some(0)),
+                    "{} {:?}",
+                    m.name,
+                    m.power
+                );
             }
         }
     }

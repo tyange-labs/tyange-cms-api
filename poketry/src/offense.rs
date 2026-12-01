@@ -112,8 +112,8 @@ pub fn recommend_moves(pokemon: &Pokemon, count: usize) -> Vec<&'static Move> {
 mod tests {
     use super::*;
     use crate::pokemon::find_team;
-    use std::collections::HashSet;
     use Type::*;
+    use std::collections::HashSet;
 
     fn mv(kind: Type, power: Option<u32>, class: DamageClass) -> Move {
         Move {
@@ -131,7 +131,10 @@ mod tests {
     #[test]
     fn 방어_쪽_목록은_도감_전체를_센다() {
         let list = defenders();
-        assert_eq!(list.iter().map(|d| d.weight as usize).sum::<usize>(), pokedex().len());
+        assert_eq!(
+            list.iter().map(|d| d.weight as usize).sum::<usize>(),
+            pokedex().len()
+        );
         let mut shapes: Vec<&Vec<Type>> = list.iter().map(|d| &d.types).collect();
         shapes.sort_by_key(|t| t.iter().map(|&x| x as u8).collect::<Vec<_>>());
         shapes.dedup();
@@ -139,7 +142,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "F1 을 구현한 뒤 이 줄을 지우세요"]
     fn f1_가장_큰_배율을_돌려준다() {
         let fire = mv(Fire, Some(80), DamageClass::Special);
         let water = mv(Water, Some(80), DamageClass::Special);
@@ -150,7 +152,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "F1 을 구현한 뒤 이 줄을 지우세요"]
     fn f1_피해를_주지_않는_기술은_세지_않는다() {
         let none = mv(Electric, None, DamageClass::Status);
         let zero = mv(Electric, Some(0), DamageClass::Status);
@@ -163,9 +164,18 @@ mod tests {
     #[ignore = "F2 를 구현한 뒤 이 줄을 지우세요"]
     fn f2_효과적으로_칠_수_있는_무게를_센다() {
         let defs = vec![
-            Defender { types: vec![Grass], weight: 3 },
-            Defender { types: vec![Water], weight: 2 },
-            Defender { types: vec![Fire], weight: 1 },
+            Defender {
+                types: vec![Grass],
+                weight: 3,
+            },
+            Defender {
+                types: vec![Water],
+                weight: 2,
+            },
+            Defender {
+                types: vec![Fire],
+                weight: 1,
+            },
         ];
         let fire = mv(Fire, Some(80), DamageClass::Special);
         let c = coverage_of(&[&fire], &defs);
@@ -209,7 +219,11 @@ mod tests {
         let team = find_team(&["리자몽"]).unwrap();
         let defs = defenders();
         let hit = |ms: &[&Move]| coverage_of(ms, &defs).hit_weight;
-        let best_single = candidates(team[0]).iter().map(|m| hit(&[*m])).max().unwrap();
+        let best_single = candidates(team[0])
+            .iter()
+            .map(|m| hit(&[*m]))
+            .max()
+            .unwrap();
         let one = recommend_moves(team[0], 1);
         assert_eq!(one.len(), 1);
         assert_eq!(hit(&[one[0]]), best_single);
