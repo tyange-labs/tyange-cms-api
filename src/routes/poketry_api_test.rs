@@ -18,26 +18,26 @@ async fn post(body: Value) -> (StatusCode, String) {
 
 #[tokio::test]
 async fn five_members_get_a_slot_plan() {
-    let (status, body) = analyze(json!(["리자몽", "가디안", "루카리오", "갸라도스", "마기라스"])).await;
+    let (status, body) = analyze(json!(["메가니움", "이상해꽃", "리자몽", "파이어로", "갸라도스"])).await;
     assert_eq!(status, StatusCode::OK);
 
     let data = &serde_json::from_str::<Value>(&body).unwrap()["data"];
     assert_eq!(data["team"].as_array().unwrap().len(), 5);
-    assert_eq!(data["team"][0]["types"], json!(["불꽃", "비행"]));
+    assert_eq!(data["team"][0]["types"], json!(["풀"]));
     assert_eq!(data["weaknesses"].as_array().unwrap().len(), 18);
 
     let slots = data["plan"]["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 1);
     assert!(!slots[0]["picks"].as_array().unwrap().is_empty());
-    assert_eq!(slots[0]["covers"], json!(["전기"]));
-    assert_eq!(slots[0]["spot_increase_if_removed"], json!(0));
+    assert_eq!(slots[0]["covers"], json!(["전기", "바위"]));
+    assert_eq!(slots[0]["spot_increase_if_removed"], json!(1));
     assert_eq!(data["fixes"], json!([]));
 }
 
 #[tokio::test]
 async fn six_members_get_fixes_per_weak_type() {
     let (status, body) = analyze(json!([
-        "리자몽", "가디안", "루카리오", "갸라도스", "마기라스", "님피아"
+        "메가니움", "이상해꽃", "리자몽", "파이어로", "갸라도스", "마기라스"
     ]))
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -259,23 +259,23 @@ async fn six_members_get_type_combo_options_grouped_by_who_leaves() {
     let spots: Vec<Value> = data["weak_spots"].as_array().unwrap().clone();
     assert_eq!(
         spots,
-        ["물", "전기", "얼음", "바위"].map(|t| json!(t))
+        ["전기", "바위"].map(|t| json!(t))
     );
 
     let members = data["member_swaps"].as_array().unwrap();
     assert!(members.len() > 1, "{members:?}");
     assert_eq!(members[0]["remove"]["name"], json!("리자몽"));
     let best = &members[0]["options"][0];
-    assert_eq!(best["types"], json!(["물"]));
-    assert_eq!(best["spot_count"], json!(2));
-    assert_eq!(best["fills"], json!(["물", "얼음"]));
+    assert_eq!(best["types"], json!(["노말", "페어리"]));
+    assert_eq!(best["spot_count"], json!(0));
+    assert_eq!(best["fills"], json!(["전기", "바위"]));
     let names: Vec<&str> = best["pokemon"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"빈티나") && names.contains(&"별가사리"), "{names:?}");
+    assert!(names.contains(&"푸린") && names.contains(&"푸크린"), "{names:?}");
 
     let mut seen_members = std::collections::HashSet::new();
     let mut previous_best = (0, i64::MAX);
@@ -452,4 +452,32 @@ async fn learnable_moves_of_an_unknown_pokemon_are_404() {
     let cli = TestClient::new(OpenApiService::new(PoketryApi, "test", "1.0"));
     let resp = cli.get("/poketry/pokedex/999999/moves").send().await;
     assert_eq!(resp.0.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn weak_fix_options_say_which_type_resists_and_what_new_weakness_comes() {
+    let team = json!(["메가니움", "리오르", "악비르", "아쿠스타", "전룡", "리자몽"]);
+    let (status, body) = post(json!({ "names": team, "limit": 50 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let bug = data["weak_fixes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["weak_type"] == json!("벌레"))
+        .unwrap();
+    let options = bug["members"][0]["options"].as_array().unwrap();
+    for o in options {
+        let resisting = o["resisting"].as_array().unwrap();
+        assert!(!resisting.is_empty());
+        assert!(resisting.iter().all(|t| o["types"].as_array().unwrap().contains(t)));
+        assert!(o["multiplier"].as_f64().unwrap() < 1.0);
+    }
+    // 벌레/강철은 강철만 벌레를 막고, 벌레 타입이 붙어서 불꽃에 4배가 된다.
+    let steel_bug = options.iter().find(|o| o["types"] == json!(["벌레", "강철"])).unwrap();
+    assert_eq!(steel_bug["resisting"], json!(["강철"]));
+    assert!(steel_bug["weak_to"].as_array().unwrap().iter().any(|w| w["type"] == json!("불꽃") && w["multiplier"].as_f64() == Some(4.0)));
+    // 4배 약점이 있는 조합은 같은 조건의 4배 약점 없는 조합보다 뒤에 온다.
+    let pos = |types: Value| options.iter().position(|o| o["types"] == types).unwrap();
+    assert!(pos(json!(["벌레", "강철"])) > pos(json!(["강철"])));
 }

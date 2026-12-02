@@ -83,6 +83,20 @@ pub struct WeakFixOption {
     pub fills: Vec<String>,
     /// 지금은 아닌데 바꾸면 새로 위험해지는 타입.
     pub opens: Vec<String>,
+    /// 들어오는 타입 조합 중 그 위험 타입을 반감 이하로 받아 주는 타입(나머지는 막는 데 도움이 안 된다).
+    pub resisting: Vec<String>,
+    /// 그 위험 타입에 대한 이 조합의 배율(0, 0.25, 0.5).
+    pub multiplier: f32,
+    /// 이 조합이 2배 이상으로 맞는 공격 타입(새 포켓몬이 가져오는 약점), 심한 순.
+    pub weak_to: Vec<TypeMultiplier>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct TypeMultiplier {
+    #[oai(rename = "type")]
+    pub kind: String,
+    pub multiplier: f32,
 }
 
 #[derive(Debug, Object)]
@@ -722,6 +736,16 @@ fn weak_fixes_of(team: &[&Pokemon], limit: usize) -> Vec<WeakFixItem> {
                             spot_count: o.spot_count as u32,
                             fills: o.fills.iter().map(|t| t.name().to_string()).collect(),
                             opens: o.opens.iter().map(|t| t.name().to_string()).collect(),
+                            resisting: o.resisting.iter().map(|t| t.name().to_string()).collect(),
+                            multiplier: o.multiplier,
+                            weak_to: o
+                                .shape_weak
+                                .iter()
+                                .map(|(t, m)| TypeMultiplier {
+                                    kind: t.name().to_string(),
+                                    multiplier: *m,
+                                })
+                                .collect(),
                         })
                         .collect(),
                 })
