@@ -360,3 +360,22 @@ async fn a_move_that_a_machine_teaches_reports_its_machine() {
             .all(|m| m["level"].is_number() || m["machine"].is_string())
     );
 }
+
+#[tokio::test]
+async fn weakness_rows_carry_member_counts_for_each_type() {
+    let (status, body) = analyze(json!(["리자몽", "갸라도스", "루카리오"])).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = data(&body)["weaknesses"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 18);
+    let rock = rows.iter().find(|r| r["attack_type"] == json!("바위")).unwrap();
+    assert_eq!(rock["weak_count"], json!(2));
+    assert_eq!(rock["weak4_count"], json!(1));
+    assert_eq!(rock["resist_count"], json!(1));
+    assert_eq!(rock["immune_count"], json!(0));
+    let ground = rows.iter().find(|r| r["attack_type"] == json!("땅")).unwrap();
+    assert_eq!(ground["immune_count"], json!(2));
+    for r in &rows {
+        let n = r["weak_count"].as_u64().unwrap() + r["resist_count"].as_u64().unwrap() + r["immune_count"].as_u64().unwrap();
+        assert!(n <= 3);
+    }
+}
