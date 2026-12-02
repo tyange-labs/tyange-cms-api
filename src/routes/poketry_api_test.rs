@@ -310,3 +310,50 @@ async fn six_members_get_type_combo_options_grouped_by_who_leaves() {
         }
     }
 }
+
+#[tokio::test]
+async fn analysis_includes_offense_with_up_to_four_moves_per_member() {
+    let (status, body) = analyze(json!(["리자몽", "가디안", "루카리오"])).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let offense = &data(&body)["offense"];
+    let total = offense["total_weight"].as_u64().unwrap();
+    assert!(total > 0);
+    assert!(offense["hit_weight"].as_u64().unwrap() <= total);
+
+    let members = offense["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3);
+    for m in members {
+        let moves = m["moves"].as_array().unwrap();
+        assert!(!moves.is_empty() && moves.len() <= 4);
+        assert!(moves.iter().all(|mv| mv["gain"].as_u64().unwrap() > 0));
+        assert!(moves.iter().all(|mv| mv["class"] != json!("status")));
+        assert!(m["hit_weight"].as_u64().unwrap() <= m["total_weight"].as_u64().unwrap());
+    }
+    // 한 마리만 있을 때보다 셋이 모이면 더 많이 친다.
+    let (_, one) = analyze(json!(["리자몽"])).await;
+    assert!(
+        offense["hit_weight"].as_u64().unwrap()
+            >= data(&one)["offense"]["hit_weight"].as_u64().unwrap()
+    );
+
+    let uncovered = offense["uncovered"].as_array().unwrap();
+    assert!(uncovered.len() <= 6);
+    let weights: Vec<u64> = uncovered
+        .iter()
+        .map(|u| u["weight"].as_u64().unwrap())
+        .collect();
+    assert!(weights.windows(2).all(|w| w[0] >= w[1]));
+}
+
+#[tokio::test]
+async fn a_move_that_a_machine_teaches_reports_its_machine() {
+    let (_, body) = analyze(json!(["리자몽"])).await;
+    let moves = data(&body)["offense"]["members"][0]["moves"].clone();
+    let moves = moves.as_array().unwrap();
+    assert!(
+        moves
+            .iter()
+            .all(|m| m["level"].is_number() || m["machine"].is_string())
+    );
+}
