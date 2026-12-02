@@ -90,6 +90,99 @@ pub fn threats(team: &[&Pokemon]) -> Vec<Threat> {
     list
 }
 
+/// 팀원들이 2배 이상으로 맞는 공격 타입별로 팀원 비트 마스크를 만든다(팀원은 최대 6명).
+fn weak_masks(members: &[Vec<Type>]) -> Vec<u8> {
+    Type::ALL
+        .iter()
+        .map(|&a| {
+            members
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| multiplier_for(a, m) >= 2.0)
+                .fold(0u8, |mask, (i, _)| mask | (1 << i))
+        })
+        .collect()
+}
+
+/// 공격 타입 한 개·두 개 조합 중 가장 많은 팀원을 한꺼번에 약하게 하는 조합의 인원수(`worst`)와,
+/// 그 인원수에 이르는 두 타입 조합의 수(`at_worst`)를 돌려준다. 둘 다 작을수록 팀이 안전하다.
+pub fn worst_threat(members: &[Vec<Type>]) -> (usize, usize) {
+    let masks = weak_masks(members);
+    let mut worst = masks
+        .iter()
+        .map(|m| m.count_ones() as usize)
+        .max()
+        .unwrap_or(0);
+    let mut at_worst = 0;
+    for i in 0..masks.len() {
+        for j in (i + 1)..masks.len() {
+            let n = (masks[i] | masks[j]).count_ones() as usize;
+            if n > worst {
+                worst = n;
+                at_worst = 1;
+            } else if n == worst {
+                at_worst += 1;
+            }
+        }
+    }
+    (worst, at_worst)
+}
+
+#[derive(Debug, Clone)]
+pub struct ThreatSwap<'a> {
+    pub out: &'a Pokemon,
+    /// 들어오는 포켓몬의 타입 조합(정렬됨).
+    pub shape: Vec<Type>,
+    pub candidates: Vec<&'a Pokemon>,
+    /// 바꾼 뒤 가장 많은 팀원을 한꺼번에 약하게 하는 조합의 인원수와 그 조합 수.
+    pub worst: usize,
+    pub at_worst: usize,
+}
+
+/// 팀원 한 명을 도감의 포켓몬으로 바꿨을 때 "가장 위험한 공격 타입 조합"이 나아지는 교체를 좋은 순으로 돌려준다.
+/// 나아졌다는 건 (가장 많이 약한 인원수, 그 인원수에 이르는 조합 수)가 더 작아졌다는 뜻이다.
+/// 팀에서 누가 빠지는지, 들어오는 타입 조합이 무엇인지에 따라 결과가 정해져서 타입 조합별로 묶어 계산한다.
+pub fn recommend_threat_swaps<'a>(
+    team: &[&'a Pokemon],
+    pokedex: &'a [Pokemon],
+) -> Vec<ThreatSwap<'a>> {
+    let base: Vec<Vec<Type>> = team.iter().map(|p| p.types()).collect();
+    let current = worst_threat(&base);
+    let mut shapes: Vec<(Vec<Type>, Vec<&'a Pokemon>)> = Vec::new();
+    for p in pokedex
+        .iter()
+        .filter(|p| !team.iter().any(|t| t.id == p.id))
+    {
+        let mut shape = p.types();
+        shape.sort_by_key(|&t| t as u8);
+        match shapes.iter_mut().find(|(s, _)| *s == shape) {
+            Some((_, list)) => list.push(p),
+            None => shapes.push((shape, vec![p])),
+        }
+    }
+    let mut result = Vec::new();
+    for (i, out) in team.iter().enumerate() {
+        for (shape, candidates) in &shapes {
+            let mut trial = base.clone();
+            trial[i] = shape.clone();
+            let (worst, at_worst) = worst_threat(&trial);
+            if (worst, at_worst) < current {
+                let mut candidates = candidates.clone();
+                candidates.sort_by_key(|p| std::cmp::Reverse(p.capture_rate));
+                result.push(ThreatSwap {
+                    out,
+                    shape: shape.clone(),
+                    candidates,
+                    worst,
+                    at_worst,
+                });
+            }
+        }
+    }
+    result.sort_by_key(|s| (s.worst, s.at_worst));
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,5 +252,48 @@ mod tests {
             single_total as usize >= dex.len(),
             "한 포켓몬이 두 타입이면 두 번 센다"
         );
+    }
+
+    #[test]
+    fn 가장_위험한_조합의_인원수와_조합_수를_센다() {
+        // 리자몽(불꽃/비행)은 바위·전기·물에, 루카리오(격투/강철)는 불꽃·땅·격투에 약하다. 둘을 함께 맞히는 건 서로 다른 타입 한 쌍이다.
+        let team = find_team(&["리자몽", "루카리오"]).unwrap();
+        let members: Vec<Vec<Type>> = team.iter().map(|p| p.types()).collect();
+        let (worst, at_worst) = worst_threat(&members);
+        assert_eq!(worst, 2);
+        assert!(at_worst >= 1);
+        // 한 명뿐이면 최악은 1명.
+        let one = vec![members[0].clone()];
+        assert_eq!(worst_threat(&one).0, 1);
+    }
+
+    #[test]
+    fn 위협을_줄이는_교체만_좋은_순으로_나온다() {
+        let team = find_team(&["리자몽", "갸라도스", "루카리오"]).unwrap();
+        let members: Vec<Vec<Type>> = team.iter().map(|p| p.types()).collect();
+        let current = worst_threat(&members);
+        let swaps = recommend_threat_swaps(&team, crate::pokemon::pokedex());
+        assert!(!swaps.is_empty());
+        assert!(swaps.iter().all(|s| (s.worst, s.at_worst) < current));
+        assert!(
+            swaps
+                .windows(2)
+                .all(|w| (w[0].worst, w[0].at_worst) <= (w[1].worst, w[1].at_worst))
+        );
+        // 팀에 이미 있는 포켓몬은 들어오지 않고, 후보는 모두 그 타입 조합이다.
+        for s in &swaps {
+            for c in &s.candidates {
+                assert!(!team.iter().any(|t| t.id == c.id));
+                let mut shape = c.types();
+                shape.sort_by_key(|&t| t as u8);
+                assert_eq!(shape, s.shape);
+            }
+        }
+        // 바꾼 뒤의 값은 실제로 다시 계산한 값과 같다.
+        let s = &swaps[0];
+        let i = team.iter().position(|t| t.id == s.out.id).unwrap();
+        let mut after = members.clone();
+        after[i] = s.shape.clone();
+        assert_eq!(worst_threat(&after), (s.worst, s.at_worst));
     }
 }

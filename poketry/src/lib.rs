@@ -21,5 +21,5 @@ pub use pokemon::{
     Pokemon, UnknownPokemon, UnknownPokemonId, find, find_by_id, find_team, find_team_by_ids,
     pokedex,
 };
-pub use threat::{Threat, threats};
+pub use threat::{Threat, ThreatSwap, recommend_threat_swaps, threats, worst_threat};
 pub use types::{Type, effectiveness};

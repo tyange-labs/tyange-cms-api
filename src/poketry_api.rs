@@ -4,7 +4,8 @@ use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi
 use poketry::{
     DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
     find_team_by_ids, learnable, pokedex, recommend_fixes, recommend_slots,
-    recommend_swap, recommend_team_moves, team_score, team_weakness, threats, weak_spot,
+    recommend_swap, recommend_team_moves, recommend_threat_swaps, team_score, team_weakness, threats,
+    weak_spot, worst_threat,
 };
 
 use crate::models::ApiResponse;
@@ -58,6 +59,7 @@ pub struct AnalyzeResponse {
     pub member_swaps: Vec<MemberSwapsItem>,
     pub offense: OffenseItem,
     pub threats: ThreatsItem,
+    pub threat_swaps: Vec<ThreatSwapsItem>,
 }
 
 #[derive(Debug, Object)]
@@ -75,7 +77,29 @@ pub struct ThreatItem {
 
 #[derive(Debug, Object)]
 #[oai(rename_all = "snake_case")]
+pub struct ThreatSwapOption {
+    /// 들어오는 포켓몬의 타입 조합.
+    pub types: Vec<String>,
+    /// 그 조합의 포켓몬(팀에 없는 것만, 잡기 쉬운 순).
+    pub pokemon: Vec<PokemonItem>,
+    /// 바꾼 뒤 가장 많은 팀원을 한꺼번에 약하게 하는 공격 타입 조합의 인원수.
+    pub worst: u32,
+    /// 그 인원수에 이르는 공격 타입 조합의 수(적을수록 좋다).
+    pub at_worst: u32,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct ThreatSwapsItem {
+    pub remove: PokemonItem,
+    pub options: Vec<ThreatSwapOption>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
 pub struct ThreatsItem {
+    /// 지금 가장 위험한 공격 타입 조합이 한꺼번에 약하게 하는 팀원 수.
+    pub worst: u32,
     /// 팀에 가장 위험한 공격 타입 조합. 위협받는 팀원이 많은 순, 같으면 맞는 정도·도감의 흔한 정도 순.
     pub danger: Vec<ThreatItem>,
     /// 팀원 누구도 약하지 않고 받아 내는 팀원이 많은 공격 타입(한 개짜리).
@@ -365,6 +389,11 @@ impl PoketryApi {
 
         let offense = offense_of(&team);
         let threats = threats_of(&team);
+        let threat_swaps = if team.len() == MAX_TEAM {
+            threat_swaps_by_member(&team, limit)
+        } else {
+            Vec::new()
+        };
 
         Ok(Json(ApiResponse {
             status: true,
@@ -378,6 +407,7 @@ impl PoketryApi {
                 member_swaps,
                 offense,
                 threats,
+                threat_swaps,
             }),
             message: None,
         }))
@@ -580,8 +610,34 @@ fn threats_of(team: &[&Pokemon]) -> ThreatsItem {
         .collect();
     safe.sort_by_key(|t| (Reverse(t.resists.len()), Reverse(t.dex_weight)));
 
+    let members: Vec<Vec<Type>> = team.iter().map(|p| p.types()).collect();
     ThreatsItem {
+        worst: worst_threat(&members).0 as u32,
         danger: danger.into_iter().map(item).collect(),
         safe: safe.into_iter().take(THREATS_SHOWN).map(item).collect(),
     }
+}
+
+/// 6마리 팀에서 팀원마다 "이 팀원을 빼고 무엇을 넣으면 가장 위험한 공격 타입 조합이 나아지나"를 모은다.
+/// 들어오는 포켓몬은 타입 조합으로 묶고, 팀원마다 좋은 조합부터 `limit`개, 팀원은 각자 최선의 교체가 좋은 순으로 늘어놓는다.
+fn threat_swaps_by_member(team: &[&Pokemon], limit: usize) -> Vec<ThreatSwapsItem> {
+    let all = recommend_threat_swaps(team, pokedex());
+    let mut members: Vec<ThreatSwapsItem> = Vec::new();
+    for swap in all {
+        let option = ThreatSwapOption {
+            types: swap.shape.iter().map(|t| t.name().to_string()).collect(),
+            pokemon: swap.candidates.iter().map(|p| (*p).into()).collect(),
+            worst: swap.worst as u32,
+            at_worst: swap.at_worst as u32,
+        };
+        match members.iter_mut().find(|m| m.remove.id == swap.out.id) {
+            Some(m) if m.options.len() < limit => m.options.push(option),
+            Some(_) => {}
+            None => members.push(ThreatSwapsItem {
+                remove: swap.out.into(),
+                options: vec![option],
+            }),
+        }
+    }
+    members
 }

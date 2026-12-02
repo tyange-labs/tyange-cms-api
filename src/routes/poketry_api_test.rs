@@ -395,3 +395,43 @@ async fn analysis_includes_attack_type_threats_to_the_team() {
         assert!(!s["resists"].as_array().unwrap().is_empty());
     }
 }
+
+#[tokio::test]
+async fn six_members_get_swaps_that_lower_the_worst_threat() {
+    let team = json!(["메가니움", "리오르", "악비르", "전룡", "아쿠스타", "리자몽"]);
+    let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let worst = data["threats"]["worst"].as_u64().unwrap();
+    assert!(worst >= 2);
+
+    let members = data["threat_swaps"].as_array().unwrap();
+    assert!(!members.is_empty());
+    let team_ids: Vec<u64> = data["team"].as_array().unwrap().iter().map(|p| p["id"].as_u64().unwrap()).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut previous = (0, 0);
+    for m in members {
+        assert!(seen.insert(m["remove"]["id"].as_u64().unwrap()), "팀원이 두 번 나옴");
+        assert!(team_ids.contains(&m["remove"]["id"].as_u64().unwrap()));
+        let options = m["options"].as_array().unwrap();
+        assert!(!options.is_empty() && options.len() <= 3);
+        let first = (options[0]["worst"].as_u64().unwrap(), options[0]["at_worst"].as_u64().unwrap());
+        assert!(first >= previous, "팀원은 각자 최선의 교체가 좋은 순");
+        previous = first;
+        let mut last = (0, 0);
+        for o in options {
+            let rank = (o["worst"].as_u64().unwrap(), o["at_worst"].as_u64().unwrap());
+            assert!(rank.0 <= worst, "나아지는 교체만: {o}");
+            assert!(rank >= last, "조합은 좋은 순");
+            last = rank;
+            assert!(!o["pokemon"].as_array().unwrap().is_empty());
+            assert!(o["pokemon"].as_array().unwrap().iter().all(|p| !team_ids.contains(&p["id"].as_u64().unwrap())));
+        }
+    }
+}
+
+#[tokio::test]
+async fn threat_swaps_are_only_for_full_teams() {
+    let (_, body) = analyze(json!(["리자몽", "가디안"])).await;
+    assert_eq!(data(&body)["threat_swaps"], json!([]));
+}
