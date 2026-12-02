@@ -29,8 +29,8 @@ async fn five_members_get_a_slot_plan() {
     let slots = data["plan"]["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 1);
     assert!(!slots[0]["picks"].as_array().unwrap().is_empty());
-    assert_eq!(slots[0]["covers"], json!(["전기", "격투"]));
-    assert_eq!(slots[0]["spot_increase_if_removed"], json!(0));
+    assert_eq!(slots[0]["covers"], json!(["전기", "바위"]));
+    assert_eq!(slots[0]["spot_increase_if_removed"], json!(1));
     assert_eq!(data["fixes"], json!([]));
 }
 
@@ -259,23 +259,23 @@ async fn six_members_get_type_combo_options_grouped_by_who_leaves() {
     let spots: Vec<Value> = data["weak_spots"].as_array().unwrap().clone();
     assert_eq!(
         spots,
-        ["물", "전기", "얼음", "바위"].map(|t| json!(t))
+        ["전기", "얼음", "비행", "바위"].map(|t| json!(t))
     );
 
     let members = data["member_swaps"].as_array().unwrap();
     assert!(members.len() > 1, "{members:?}");
     assert_eq!(members[0]["remove"]["name"], json!("리자몽"));
     let best = &members[0]["options"][0];
-    assert_eq!(best["types"], json!(["물"]));
+    assert_eq!(best["types"], json!(["땅", "강철"]));
     assert_eq!(best["spot_count"], json!(2));
-    assert_eq!(best["fills"], json!(["물", "얼음"]));
+    assert_eq!(best["fills"], json!(["전기", "비행"]));
     let names: Vec<&str> = best["pokemon"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"빈티나") && names.contains(&"별가사리"), "{names:?}");
+    assert!(names.contains(&"몰드류") && names.contains(&"강철톤"), "{names:?}");
 
     let mut seen_members = std::collections::HashSet::new();
     let mut previous_best = (0, i64::MAX);

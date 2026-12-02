@@ -4,6 +4,8 @@ pub mod moves;
 pub mod offense;
 pub mod pokemon;
 pub mod types;
+#[cfg(test)]
+mod validation;
 
 pub use analysis::{
     SlotPick, SlotPlan, Swap, WeakSpotFix, Weakness, defense_multiplier, multiplier_for,

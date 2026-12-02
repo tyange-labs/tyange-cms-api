@@ -26,19 +26,24 @@ pub struct Weakness {
     pub points: i32,
 }
 
-/// 한 공격 타입의 점수. 실제 대회 팀과 같은 포켓몬을 무작위로 섞은 팀을 가장 잘 가르도록 정한 값이다.
-/// 견딤: 첫 1점이 +3, 둘째가 +1, 그 뒤는 더 오르지 않는다(최대 4). 받아 줄 팀원이 하나라도 있느냐가 중요해서다.
-/// 약함: 1점이면 -1, 2점이면 -3으로 견딤으로 메울 수 있지만, 3점부터는 점수당 24씩 깎여 어떤 견딤으로도 메울 수 없다.
-/// 한두 마리가 약한 건 괜찮아도 셋이 겹치면(또는 4배와 2배가 겹치면) 그 타입은 늘 구멍이다.
+/// 타입 점수가 이 값 이하면 구멍(약점)이다. 약함 1점은 혼자서는 구멍이 아니고, 약함이 2점 이상인데 견딤이 모자랄 때부터 구멍이다.
+pub const HOLE_POINTS: i32 = -24;
+
+/// 견딤 점수에 따른 가산점. 약한 팀원이 없을 때만 쓰며, 처음 1점이 가장 크고 그 뒤로는 조금씩만 늘어난다(0, 4, 6, 7, 8, 9, 10, 10…).
+const RESIST_BONUS: [i32; 8] = [0, 4, 6, 7, 8, 9, 10, 10];
+
+/// 한 공격 타입의 점수. 실제 대회 팀과 같은 포켓몬을 무작위로 섞은 팀을 잘 가르도록 정했다(poketry/validation).
+/// - 약한 팀원이 없으면 견딤만큼 가산점(0 이상). 견딤이 많을수록 늘지만 갈수록 조금씩만 는다.
+/// - 약한 팀원이 있으면 감점(0 이하): 약함 w 점수에 `-12·w²`(1→-12, 2→-48, 3→-108, 6점부터는 -432로 멈춤),
+///   견딤 1점마다 그 감점이 절반이 된다. 그래서 약한 타입은 견딤이 아무리 많아도 0을 넘지 않고, 절벽 없이 부드럽게 변한다.
+/// 점수가 `HOLE_POINTS` 이하인 타입이 구멍이다.
 pub fn type_points(weak_weight: i32, resist_weight: i32) -> i32 {
-    let resist = 3 * resist_weight.clamp(0, 1) + (resist_weight - 1).clamp(0, 1);
-    let weak = match weak_weight {
-        w if w <= 0 => 0,
-        1 => 1,
-        2 => 3,
-        w => 24 * (w - 2),
-    };
-    resist - weak
+    let resist = resist_weight.max(0);
+    if weak_weight <= 0 {
+        return RESIST_BONUS[(resist as usize).min(RESIST_BONUS.len() - 1)];
+    }
+    let penalty = (12 * weak_weight * weak_weight).min(432) as f64;
+    -(penalty / 2f64.powi(resist)).round() as i32
 }
 
 pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
@@ -83,7 +88,7 @@ pub fn weak_spot(weaknesses: &[Weakness]) -> Vec<Type> {
     let mut result: Vec<Type> = Vec::new();
 
     for weakness in weaknesses {
-        if weakness.points < 0 {
+        if weakness.points <= HOLE_POINTS {
             result.push(weakness.attack_type);
         }
     }
@@ -395,62 +400,65 @@ mod tests {
     }
 
     #[test]
-    fn 타입_점수는_첫_견딤이_크고_약함은_셋부터_메울_수_없다() {
+    fn 타입_점수는_약하면_0_이하_안_약하면_0_이상이고_견딤이_감점을_절반씩_줄인다() {
+        // 약한 팀원이 없으면 견딤 가산점(처음 1점이 크고 갈수록 조금씩)
         assert_eq!(type_points(0, 0), 0);
-        assert_eq!(type_points(0, 1), 3);
-        assert_eq!(type_points(0, 2), 4);
-        assert_eq!(type_points(0, 9), 4);
-        assert_eq!(type_points(1, 0), -1);
-        assert_eq!(type_points(2, 0), -3);
-        assert_eq!(type_points(3, 0), -24);
-        assert_eq!(type_points(4, 0), -48);
-        assert_eq!(type_points(1, 1), 2);
-        assert_eq!(type_points(2, 1), 0);
-        assert!((0..=12).all(|r| type_points(3, r) < 0));
+        assert_eq!(type_points(0, 1), 4);
+        assert_eq!(type_points(0, 2), 6);
+        assert_eq!(type_points(0, 3), 7);
+        assert_eq!(type_points(0, 12), 10);
+        // 약함이 있으면 -12·w², 견딤 1점마다 절반
+        assert_eq!(type_points(1, 0), -12);
+        assert_eq!(type_points(1, 1), -6);
+        assert_eq!(type_points(2, 0), -48);
+        assert_eq!(type_points(2, 1), -24);
+        assert_eq!(type_points(2, 2), -12);
+        assert_eq!(type_points(3, 0), -108);
+        assert_eq!(type_points(6, 0), -432);
+        assert_eq!(type_points(9, 0), -432, "6점부터는 멈춘다");
+        // 견딤이 늘수록 점수는 늘거나 같고(약하면 0 이하에 머문다), 약함이 늘수록 줄어든다
+        for w in 0..=8 {
+            for r in 0..12 {
+                assert!(type_points(w, r + 1) >= type_points(w, r), "{w} {r}");
+                if w > 0 {
+                    assert!(type_points(w, r) <= 0, "약하면 0 이하: {w} {r}");
+                    assert!(type_points(w + 1, r) <= type_points(w, r), "{w} {r}");
+                }
+            }
+        }
+        // 견딤이 하나라도 있고 약함이 없는 타입은 약함이 있는 타입보다 늘 좋다
+        assert!(type_points(0, 1) > type_points(1, 12));
     }
 
     #[test]
-    fn 같은_약점이_둘이면_견딤으로_메우고_셋이면_구멍이다() {
-        let two = weakness_of(&[
-            vec![Type::Grass],
-            vec![Type::Grass],
-            vec![Type::Fire],
-            vec![Type::Fire],
-        ]);
-        let ice = two.iter().find(|w| w.attack_type == Type::Ice).unwrap();
-        assert_eq!((ice.weak_weight, ice.resist_weight, ice.points), (2, 2, 1));
-        assert!(!weak_spot(&two).contains(&Type::Ice));
-
-        let three = weakness_of(&[
-            vec![Type::Grass],
-            vec![Type::Grass],
-            vec![Type::Grass],
-            vec![Type::Fire],
-            vec![Type::Fire],
-            vec![Type::Fire],
-        ]);
-        let ice = three.iter().find(|w| w.attack_type == Type::Ice).unwrap();
-        assert_eq!(
-            (ice.weak_weight, ice.resist_weight, ice.points),
-            (3, 3, -20)
-        );
-        assert!(weak_spot(&three).contains(&Type::Ice));
+    fn 구멍은_약함이_둘_이상인데_견딤이_모자랄_때부터다() {
+        let is_hole = |w, r| type_points(w, r) <= HOLE_POINTS;
+        assert!(!is_hole(1, 0), "약한 팀원 하나는 혼자서는 구멍이 아니다");
+        assert!(is_hole(2, 0) && is_hole(2, 1));
+        assert!(!is_hole(2, 2), "둘이 약해도 둘이 받아 주면 구멍이 아니다");
+        assert!(is_hole(3, 2));
+        assert!(!is_hole(3, 3));
+        assert!(is_hole(4, 3));
     }
 
     #[test]
-    fn 같은_타입_조합을_겹쳐_담으면_점수가_다양한_조합보다_덜_오른다() {
-        let base = vec![
-            vec![Type::Fire, Type::Flying],
-            vec![Type::Water, Type::Flying],
-        ];
-        let with = |extra: Vec<Type>| {
-            let mut team = base.clone();
-            team.push(extra);
-            team_score(&weakness_of(&team))
+    fn 같은_약점이_늘수록_견딤이_같아도_점수가_부드럽게_나빠진다() {
+        let team = |n: usize| -> Vec<Vec<Type>> {
+            let mut v = vec![vec![Type::Grass]; n];
+            v.extend(vec![vec![Type::Fire]; n]);
+            v
         };
-        let dup = with(vec![Type::Fire, Type::Flying]);
-        let diverse = with(vec![Type::Steel, Type::Fairy]);
-        assert!(dup < diverse, "겹침 {dup} 다양 {diverse}");
+        let ice = |n: usize| {
+            let table = weakness_of(&team(n));
+            let w = table.iter().find(|w| w.attack_type == Type::Ice).unwrap();
+            (w.weak_weight, w.resist_weight, w.points)
+        };
+        assert_eq!(ice(1), (1, 1, -6));
+        assert_eq!(ice(2), (2, 2, -12));
+        assert_eq!(ice(3), (3, 3, -14));
+        let spots = |n: usize| weak_spot(&weakness_of(&team(n)));
+        assert!(!spots(2).contains(&Type::Ice));
+        assert!(!spots(3).contains(&Type::Ice));
     }
 
     #[test]
@@ -497,12 +505,12 @@ mod tests {
     #[test]
     fn recommend_swap_포획률이_정렬_3순위다() {
         let team = find_team(&[
+            "메가니움",
+            "이상해꽃",
             "리자몽",
-            "가디안",
-            "루카리오",
+            "파이어로",
             "갸라도스",
             "마기라스",
-            "님피아",
         ])
         .unwrap();
         let swaps = recommend_swap(&team, pokedex());
@@ -610,9 +618,9 @@ mod tests {
         let plan = recommend_slots(&team, pokedex());
         let slot = &plan.slots[0];
 
-        assert_eq!(slot.slot_types, vec![Type::Grass, Type::Poison]);
-        assert_eq!(slot.covers, vec![Type::Electric, Type::Fighting]);
-        assert_eq!(slot.spot_increase_if_removed, 0);
+        assert_eq!(slot.slot_types, vec![Type::Water, Type::Ground]);
+        assert_eq!(slot.covers, vec![Type::Electric, Type::Rock]);
+        assert_eq!(slot.spot_increase_if_removed, 1);
     }
 
     #[test]
