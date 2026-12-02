@@ -23,6 +23,16 @@ pub struct Weakness {
     pub attack_type: Type,
     pub resist_weight: i32,
     pub weak_weight: i32,
+    pub points: i32,
+}
+
+/// 한 공격 타입의 점수. 팀원이 약할수록 점수가 급격히 깎이고, 견디는 팀원이 늘어도 점수는 서서히 오르다 멈춘다.
+/// 견딤: 처음 2점까지는 점수당 2점, 그다음 2점은 점수당 1점, 4점부터는 더 오르지 않는다(최대 6).
+/// 약함: 1점이면 -2, 2점이면 -6, 3점이면 -12처럼 겹칠수록 더 크게 깎인다(점수 w 에 대해 -w*(w+1)).
+/// 이렇게 하면 비슷한 팀원을 겹쳐 담아도 견딤 점수가 부풀지 않고, 같은 약점이 겹치면 크게 벌점을 받는다.
+pub fn type_points(weak_weight: i32, resist_weight: i32) -> i32 {
+    let resist = 2 * resist_weight.min(2) + (resist_weight - 2).clamp(0, 2);
+    resist - weak_weight * (weak_weight + 1)
 }
 
 pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
@@ -39,7 +49,7 @@ pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
             } else if m >= 2.0 {
                 weak += 1;
             } else if m == 0.0 {
-                resist += 3;
+                resist += 2;
             } else if m <= 0.25 {
                 resist += 2;
             } else if m < 1.0 {
@@ -51,6 +61,7 @@ pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
             attack_type: attack,
             weak_weight: weak,
             resist_weight: resist,
+            points: type_points(weak, resist),
         });
     }
 
@@ -66,7 +77,7 @@ pub fn weak_spot(weaknesses: &[Weakness]) -> Vec<Type> {
     let mut result: Vec<Type> = Vec::new();
 
     for weakness in weaknesses {
-        if weakness.weak_weight > weakness.resist_weight {
+        if weakness.points < 0 {
             result.push(weakness.attack_type);
         }
     }
@@ -78,7 +89,7 @@ pub fn team_score(weakness: &[Weakness]) -> i32 {
     let mut result = 0;
 
     for weak in weakness {
-        result = result + (weak.resist_weight - weak.weak_weight);
+        result += weak.points;
     }
 
     result
@@ -349,7 +360,7 @@ mod tests {
         assert_eq!(row(Type::Normal, vec![Type::Grass]), (0, 0));
         assert_eq!(row(Type::Water, vec![Type::Grass]), (0, 1));
         assert_eq!(row(Type::Grass, vec![Type::Fire, Type::Dragon]), (0, 2));
-        assert_eq!(row(Type::Normal, vec![Type::Ghost]), (0, 3));
+        assert_eq!(row(Type::Normal, vec![Type::Ghost]), (0, 2));
     }
 
     #[test]
@@ -364,7 +375,7 @@ mod tests {
         };
         assert_eq!(row(Type::Water), (1, 0));
         assert_eq!(row(Type::Grass), (2, 1));
-        assert_eq!(row(Type::Electric), (0, 3));
+        assert_eq!(row(Type::Electric), (0, 2));
 
         let team = find_team(&["리자몽", "가디안", "루카리오", "갸라도스", "마기라스"]).unwrap();
         let types: Vec<Vec<Type>> = team.iter().map(|p| p.types()).collect();
@@ -375,6 +386,56 @@ mod tests {
                 .collect()
         };
         assert_eq!(counts(weakness_of(&types)), counts(team_weakness(&team)));
+    }
+
+    #[test]
+    fn 타입_점수는_견딤은_서서히_오르다_멈추고_약함은_겹칠수록_크게_깎인다() {
+        assert_eq!(type_points(0, 0), 0);
+        assert_eq!(type_points(0, 1), 2);
+        assert_eq!(type_points(0, 2), 4);
+        assert_eq!(type_points(0, 3), 5);
+        assert_eq!(type_points(0, 4), 6);
+        assert_eq!(type_points(0, 9), 6);
+        assert_eq!(type_points(1, 0), -2);
+        assert_eq!(type_points(2, 0), -6);
+        assert_eq!(type_points(3, 0), -12);
+        assert!(type_points(2, 0) < 2 * type_points(1, 0));
+        assert_eq!(type_points(1, 1), 0);
+    }
+
+    #[test]
+    fn 같은_약점이_두_명이면_견딤이_둘이어도_약점으로_본다() {
+        let table = weakness_of(&[
+            vec![Type::Grass],
+            vec![Type::Grass],
+            vec![Type::Fire],
+            vec![Type::Fire],
+        ]);
+        let ice = table.iter().find(|w| w.attack_type == Type::Ice).unwrap();
+        assert_eq!((ice.weak_weight, ice.resist_weight, ice.points), (2, 2, -2));
+        let water = table.iter().find(|w| w.attack_type == Type::Water).unwrap();
+        assert_eq!(
+            (water.weak_weight, water.resist_weight, water.points),
+            (2, 2, -2)
+        );
+        let spots = weak_spot(&table);
+        assert!(spots.contains(&Type::Ice) && spots.contains(&Type::Water));
+    }
+
+    #[test]
+    fn 같은_타입_조합을_겹쳐_담으면_점수가_다양한_조합보다_덜_오른다() {
+        let base = vec![
+            vec![Type::Fire, Type::Flying],
+            vec![Type::Water, Type::Flying],
+        ];
+        let with = |extra: Vec<Type>| {
+            let mut team = base.clone();
+            team.push(extra);
+            team_score(&weakness_of(&team))
+        };
+        let dup = with(vec![Type::Fire, Type::Flying]);
+        let diverse = with(vec![Type::Steel, Type::Fairy]);
+        assert!(dup < diverse, "겹침 {dup} 다양 {diverse}");
     }
 
     #[test]
@@ -534,9 +595,9 @@ mod tests {
         let plan = recommend_slots(&team, pokedex());
         let slot = &plan.slots[0];
 
-        assert_eq!(slot.slot_types, vec![Type::Ground, Type::Steel]);
-        assert_eq!(slot.covers, vec![Type::Electric, Type::Rock]);
-        assert_eq!(slot.spot_increase_if_removed, 2);
+        assert_eq!(slot.slot_types, vec![Type::Electric, Type::Flying]);
+        assert_eq!(slot.covers, vec![Type::Fighting, Type::Steel]);
+        assert_eq!(slot.spot_increase_if_removed, 1);
     }
 
     #[test]

@@ -32,6 +32,8 @@ pub struct WeaknessRow {
     pub attack_type: String,
     pub weak_weight: i32,
     pub resist_weight: i32,
+    /// 이 공격 타입의 점수(음수면 약점). 팀 점수는 18개 타입 점수의 합이다.
+    pub points: i32,
 }
 
 #[derive(Debug, Object)]
@@ -244,6 +246,7 @@ impl From<&poketry::Weakness> for WeaknessRow {
             attack_type: w.attack_type.name().to_string(),
             weak_weight: w.weak_weight,
             resist_weight: w.resist_weight,
+            points: w.points,
         }
     }
 }
