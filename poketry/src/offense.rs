@@ -3,6 +3,8 @@ use crate::moves::{DamageClass, Move, learnable};
 use crate::pokemon::{Pokemon, pokedex};
 use crate::types::Type;
 
+const MIN_POWER: u32 = 50;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defender {
     pub types: Vec<Type>,
@@ -102,9 +104,12 @@ pub fn coverage_of(moves: &[&Move], defenders: &[Defender]) -> Coverage {
 //   "너무 낮다"의 기준은 직접 정한다. 위력 18 짜리 연속펀치(노말)를 4개 중 하나로 들고 갈 만한가? 명중률이 낮은 기술은 어떻게 볼지도 생각해 본다(명중도 "없음"일 수 있다).
 //   돌려주는 기술은 복사하지 않고 가리키는 것 그대로(&'static Move) 담는다. learnable 이 이미 그렇게 주니, 그대로 이어 담으면 된다.
 //   확인: f3 테스트의 #[ignore] 를 지우고 `cargo test -p poketry offense::tests::f3`.
-#[allow(unused_variables)]
 pub fn candidates(pokemon: &Pokemon) -> Vec<&'static Move> {
-    todo!()
+    learnable(pokemon.id)
+        .iter()
+        .map(|l| l.0)
+        .filter(|m| m.class != DamageClass::Status && m.power >= Some(MIN_POWER))
+        .collect()
 }
 
 // TODO(F4): recommend_moves
@@ -204,7 +209,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "F3 을 구현한 뒤 이 줄을 지우세요"]
     fn f3_배우는_기술_중_피해를_주는_것만_후보로_한다() {
         let team = find_team(&["리자몽"]).unwrap();
         let list = candidates(team[0]);
