@@ -1,8 +1,9 @@
 use poem::http::StatusCode;
 use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
 use poketry::{
-    evolutions, find_team, find_team_by_ids, pokedex, recommend_fixes, recommend_slots,
-    recommend_swap, team_score, team_weakness, weak_spot, Pokemon, Type,
+    DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
+    find_team_by_ids, learnable, pokedex, recommend_fixes, recommend_moves, recommend_slots,
+    recommend_swap, team_score, team_weakness, weak_spot,
 };
 
 use crate::models::ApiResponse;
@@ -52,6 +53,48 @@ pub struct AnalyzeResponse {
     pub plan: Option<SlotPlanItem>,
     pub fixes: Vec<FixItem>,
     pub member_swaps: Vec<MemberSwapsItem>,
+    pub offense: OffenseItem,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct MoveItem {
+    pub id: u32,
+    pub name: String,
+    #[oai(rename = "type")]
+    pub kind: String,
+    pub class: String,
+    pub power: Option<u32>,
+    pub accuracy: Option<u32>,
+    pub level: Option<u8>,
+    pub machine: Option<String>,
+    /// 이 기술을 앞에서 고른 기술들에 더했을 때 새로 효과적으로 치게 되는 도감 마릿수.
+    pub gain: u32,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct MemberMovesItem {
+    pub pokemon: PokemonItem,
+    pub moves: Vec<MoveItem>,
+    pub hit_weight: u32,
+    pub total_weight: u32,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct UncoveredItem {
+    pub types: Vec<String>,
+    pub weight: u32,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct OffenseItem {
+    pub hit_weight: u32,
+    pub total_weight: u32,
+    pub uncovered: Vec<UncoveredItem>,
+    pub members: Vec<MemberMovesItem>,
 }
 
 #[derive(Debug, Object)]
@@ -139,6 +182,8 @@ const REFERENCE_CACHE: &str = "public, max-age=86400";
 const DEFAULT_LIMIT: u32 = 10;
 const MAX_LIMIT: u32 = 50;
 const MAX_TEAM: usize = 6;
+const MEMBER_MOVES: usize = 4;
+const UNCOVERED_SHOWN: usize = 6;
 
 impl From<poketry::SlotPlan<'_>> for SlotPlanItem {
     fn from(p: poketry::SlotPlan<'_>) -> Self {
@@ -290,6 +335,8 @@ impl PoketryApi {
             fix.swaps.truncate(limit);
         }
 
+        let offense = offense_of(&team);
+
         Ok(Json(ApiResponse {
             status: true,
             data: Some(AnalyzeResponse {
@@ -300,6 +347,7 @@ impl PoketryApi {
                 plan: plan.map(Into::into),
                 fixes: fixes.into_iter().map(Into::into).collect(),
                 member_swaps,
+                offense,
             }),
             message: None,
         }))
@@ -392,4 +440,80 @@ fn swaps_by_member(
     }
     members.sort_by_key(|m| (m.options[0].spot_count, -m.options[0].score));
     members
+}
+
+/// 팀원마다 추천 기술(`MEMBER_MOVES`개까지)을 모으고, 그 기술 전부를 합쳐 팀이 도감을 얼마나 효과적으로 치는지 센다.
+/// 팀 전체 값은 기술이 겹쳐도 한 번만 세고, 못 치는 상대는 마릿수가 많은 타입 조합부터 `UNCOVERED_SHOWN`개만 싣는다.
+fn offense_of(team: &[&Pokemon]) -> OffenseItem {
+    let defs = defenders();
+    let mut all: Vec<&'static Move> = Vec::new();
+    let members: Vec<MemberMovesItem> = team
+        .iter()
+        .map(|p| {
+            let picked: Vec<&'static Move> =
+                recommend_moves(p).into_iter().take(MEMBER_MOVES).collect();
+            let learns = learnable(p.id);
+            let mut before = 0;
+            let moves = picked
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let hit = coverage_of(&picked[..=i], &defs).hit_weight;
+                    let learn = learns.iter().find(|(lm, _)| lm.id == m.id).map(|(_, l)| l);
+                    let item = MoveItem {
+                        id: m.id,
+                        name: m.name.clone(),
+                        kind: m.kind.name().to_string(),
+                        class: match m.class {
+                            DamageClass::Physical => "physical",
+                            DamageClass::Special => "special",
+                            DamageClass::Status => "status",
+                        }
+                        .to_string(),
+                        power: m.power,
+                        accuracy: m.accuracy,
+                        level: learn.and_then(|l| l.level),
+                        machine: learn.filter(|l| l.machine).and(m.machine.clone()),
+                        gain: hit - before,
+                    };
+                    before = hit;
+                    item
+                })
+                .collect();
+            for m in &picked {
+                if !all.iter().any(|a| a.id == m.id) {
+                    all.push(m);
+                }
+            }
+            let own = coverage_of(&picked, &defs);
+            MemberMovesItem {
+                pokemon: (*p).into(),
+                moves,
+                hit_weight: own.hit_weight,
+                total_weight: own.total_weight,
+            }
+        })
+        .collect();
+
+    let team_cover = coverage_of(&all, &defs);
+    let mut uncovered: Vec<UncoveredItem> = team_cover
+        .uncovered
+        .iter()
+        .map(|types| UncoveredItem {
+            types: types.iter().map(|t| t.name().to_string()).collect(),
+            weight: defs
+                .iter()
+                .find(|d| &d.types == types)
+                .map_or(0, |d| d.weight),
+        })
+        .collect();
+    uncovered.sort_by_key(|u| std::cmp::Reverse(u.weight));
+    uncovered.truncate(UNCOVERED_SHOWN);
+
+    OffenseItem {
+        hit_weight: team_cover.hit_weight,
+        total_weight: team_cover.total_weight,
+        uncovered,
+        members,
+    }
 }
