@@ -2,8 +2,8 @@ use poem::http::StatusCode;
 use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
 use poketry::{
     DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
-    find_team_by_ids, learnable, pokedex, recommend_fixes, recommend_moves, recommend_slots,
-    recommend_swap, team_score, team_weakness, weak_spot,
+    find_team_by_ids, learnable, pokedex, recommend_fixes, recommend_slots,
+    recommend_swap, recommend_team_moves, team_score, team_weakness, weak_spot,
 };
 
 use crate::models::ApiResponse;
@@ -442,16 +442,16 @@ fn swaps_by_member(
     members
 }
 
-/// 팀원마다 추천 기술(`MEMBER_MOVES`개까지)을 모으고, 그 기술 전부를 합쳐 팀이 도감을 얼마나 효과적으로 치는지 센다.
+/// 팀 전체가 도감을 가장 넓게 치도록 팀원마다 추천 기술(`MEMBER_MOVES`개까지)을 나눠 고르고(팀원끼리 겹치는 기술은 덜 뽑힌다),
+/// 그 기술 전부를 합쳐 팀이 도감을 얼마나 효과적으로 치는지 센다.
 /// 팀 전체 값은 기술이 겹쳐도 한 번만 세고, 못 치는 상대는 마릿수가 많은 타입 조합부터 `UNCOVERED_SHOWN`개만 싣는다.
 fn offense_of(team: &[&Pokemon]) -> OffenseItem {
     let defs = defenders();
     let mut all: Vec<&'static Move> = Vec::new();
     let members: Vec<MemberMovesItem> = team
         .iter()
-        .map(|p| {
-            let picked: Vec<&'static Move> =
-                recommend_moves(p).into_iter().take(MEMBER_MOVES).collect();
+        .zip(recommend_team_moves(team, MEMBER_MOVES))
+        .map(|(p, picked)| {
             let learns = learnable(p.id);
             let mut before = 0;
             let moves = picked
