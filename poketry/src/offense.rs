@@ -151,6 +151,62 @@ pub fn recommend_moves(pokemon: &Pokemon) -> Vec<&'static Move> {
     chosen
 }
 
+pub fn recommend_team_moves(team: &[&Pokemon], per_member: usize) -> Vec<Vec<&'static Move>> {
+    let defs = defenders();
+    let owns: Vec<Vec<Type>> = team.iter().map(|p| p.types()).collect();
+    let mut pools: Vec<Vec<&'static Move>> = team.iter().map(|p| candidates(p)).collect();
+    let mut picks: Vec<Vec<&'static Move>> = vec![Vec::new(); team.len()];
+    let mut all: Vec<&'static Move> = Vec::new();
+    let mut current: u32 = 0;
+
+    loop {
+        let mut best: Option<(usize, usize, u32)> = None;
+        for (mi, pool) in pools.iter().enumerate() {
+            if picks[mi].len() >= per_member {
+                continue;
+            }
+            for (ci, m) in pool.iter().enumerate() {
+                let mut trial = all.clone();
+                trial.push(*m);
+                let score = coverage_of(&trial, &defs).hit_weight;
+                let better = match best {
+                    None => true,
+                    Some((bm, bc, bs)) => {
+                        score > bs
+                            || (score == bs
+                                && tie_key(m, &owns[mi]) > tie_key(pools[bm][bc], &owns[bm]))
+                    }
+                };
+                if better {
+                    best = Some((mi, ci, score));
+                }
+            }
+        }
+        match best {
+            Some((mi, ci, score)) if score > current => {
+                let m = pools[mi].remove(ci);
+                picks[mi].push(m);
+                all.push(m);
+                current = score;
+            }
+            _ => break,
+        }
+    }
+
+    for (mi, p) in team.iter().enumerate() {
+        for m in recommend_moves(p) {
+            if picks[mi].len() >= per_member {
+                break;
+            }
+            if !picks[mi].iter().any(|x| x.id == m.id) && !all.iter().any(|x| x.id == m.id) {
+                picks[mi].push(m);
+                all.push(m);
+            }
+        }
+    }
+    picks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +333,49 @@ mod tests {
             let hit = coverage_of(&picked[..n], &defs).hit_weight;
             assert!(hit > last, "{n}번째 기술이 커버리지를 늘리지 못함");
             last = hit;
+        }
+    }
+
+    #[test]
+    fn 팀_기술_추천은_팀원마다_중복_없이_개수_안에서_고른다() {
+        let team = find_team(&["리자몽", "메가니움", "피카츄"]).unwrap();
+        let picks = recommend_team_moves(&team, 4);
+        assert_eq!(picks.len(), 3);
+        for (p, moves) in team.iter().zip(&picks) {
+            assert!(!moves.is_empty() && moves.len() <= 4, "{}", p.name);
+            let ids: HashSet<u32> = moves.iter().map(|m| m.id).collect();
+            assert_eq!(ids.len(), moves.len());
+            let pool: HashSet<u32> = candidates(p).iter().map(|m| m.id).collect();
+            assert!(moves.iter().all(|m| pool.contains(&m.id)));
+        }
+    }
+
+    #[test]
+    fn 팀_기술_추천은_따로_고른_것보다_팀_커버리지가_낮지_않다() {
+        let defs = defenders();
+        for names in [
+            vec!["리자몽", "메가니움", "피카츄"],
+            vec![
+                "리자몽",
+                "가디안",
+                "루카리오",
+                "갸라도스",
+                "마기라스",
+                "님피아",
+            ],
+        ] {
+            let team = find_team(&names).unwrap();
+            let separate: Vec<&Move> = team
+                .iter()
+                .flat_map(|p| recommend_moves(p).into_iter().take(4))
+                .collect();
+            let together: Vec<&Move> = recommend_team_moves(&team, 4)
+                .into_iter()
+                .flatten()
+                .collect();
+            let a = coverage_of(&separate, &defs).hit_weight;
+            let b = coverage_of(&together, &defs).hit_weight;
+            assert!(b >= a, "{names:?}: 따로 {a} 함께 {b}");
         }
     }
 }
