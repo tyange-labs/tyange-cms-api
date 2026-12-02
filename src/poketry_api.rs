@@ -1,8 +1,9 @@
 use poem::http::StatusCode;
-use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
+use poem_openapi::{param::Path, payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
+use std::cmp::Reverse;
 use poketry::{
     DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
-    find_team_by_ids, learnable, pokedex, recommend_fixes, recommend_slots,
+    find_team_by_ids, find_by_id, learnable, pokedex, recommend_fixes, recommend_slots, recommend_weak_fixes,
     recommend_swap, recommend_team_moves, team_score, team_weakness, weak_spot,
 };
 
@@ -64,6 +65,90 @@ pub struct AnalyzeResponse {
     pub fixes: Vec<FixItem>,
     pub member_swaps: Vec<MemberSwapsItem>,
     pub offense: OffenseItem,
+    pub weak_fixes: Vec<WeakFixItem>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct WeakFixOption {
+    /// 들어오는 포켓몬의 타입 조합.
+    pub types: Vec<String>,
+    /// 그 조합의 포켓몬(팀에 없는 것만, 잡기 쉬운 순).
+    pub pokemon: Vec<PokemonItem>,
+    /// 바꾼 뒤 그 타입에 약점인 팀원 수.
+    pub weak_after: u32,
+    /// 바꾼 뒤 위험 타입 수.
+    pub spot_count: u32,
+    /// 지금은 위험 타입인데 바꾸면 위험이 아니게 되는 타입.
+    pub fills: Vec<String>,
+    /// 지금은 아닌데 바꾸면 새로 위험해지는 타입.
+    pub opens: Vec<String>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct WeakFixMember {
+    /// 빠지는 팀원(그 타입에 약점인 팀원).
+    pub remove: PokemonItem,
+    /// 좋은 순: 바꾼 뒤 위험 타입이 적고, 받아 줄 팀원이 없는 약점이 적은 순.
+    pub options: Vec<WeakFixOption>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct WeakFixItem {
+    /// 위험 타입(점수가 낮은 순으로 나열).
+    pub weak_type: String,
+    /// 그 타입에 약점(2배 이상)인 팀원(포켓몬 id).
+    pub weak_members: Vec<u32>,
+    pub members: Vec<WeakFixMember>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct LearnMoveItem {
+    pub id: u32,
+    pub name: String,
+    #[oai(rename = "type")]
+    pub kind: String,
+    pub class: String,
+    pub power: Option<u32>,
+    pub accuracy: Option<u32>,
+    pub pp: u32,
+    /// 레벨업으로 배우면 그 레벨.
+    pub level: Option<u8>,
+    /// 기술머신으로 배우면 머신 이름(예: TM69).
+    pub machine: Option<String>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct MoveTypeGroup {
+    #[oai(rename = "type")]
+    pub kind: String,
+    /// 이 포켓몬의 타입과 같은 타입(자속)인가.
+    pub own: bool,
+    /// 피해를 주는 기술 수(변화기 제외).
+    pub damaging: u32,
+    /// 피해를 주는 기술은 위력이 큰 순, 그다음 변화기.
+    pub moves: Vec<LearnMoveItem>,
+}
+
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct PokemonMovesData {
+    pub pokemon_id: u32,
+    /// 자속 타입이 먼저, 그다음 피해를 주는 기술이 많은 타입 순.
+    pub groups: Vec<MoveTypeGroup>,
+}
+
+#[derive(OaiApiResponse)]
+pub enum MovesResponse {
+    #[oai(status = 200)]
+    Ok(
+        Json<ApiResponse<PokemonMovesData>>,
+        #[oai(header = "Cache-Control")] String,
+    ),
 }
 
 #[derive(Debug, Object)]
@@ -306,6 +391,24 @@ impl PoketryApi {
         )
     }
 
+    #[oai(path = "/poketry/pokedex/:id/moves", method = "get")]
+    async fn pokemon_moves(&self, id: Path<u32>) -> poem::Result<MovesResponse> {
+        let pokemon = find_by_id(pokedex(), id.0).ok_or_else(|| {
+            poem::Error::from_string(
+                format!("도감에 없는 포켓몬 id 입니다: {}", id.0),
+                StatusCode::NOT_FOUND,
+            )
+        })?;
+        Ok(MovesResponse::Ok(
+            Json(ApiResponse {
+                status: true,
+                data: Some(moves_of(pokemon)),
+                message: None,
+            }),
+            REFERENCE_CACHE.to_string(),
+        ))
+    }
+
     #[oai(path = "/poketry/analyze", method = "post")]
     async fn analyze(
         &self,
@@ -351,6 +454,11 @@ impl PoketryApi {
         }
 
         let offense = offense_of(&team);
+        let weak_fixes = if team.len() == MAX_TEAM {
+            weak_fixes_of(&team, limit)
+        } else {
+            Vec::new()
+        };
 
         Ok(Json(ApiResponse {
             status: true,
@@ -363,6 +471,7 @@ impl PoketryApi {
                 fixes: fixes.into_iter().map(Into::into).collect(),
                 member_swaps,
                 offense,
+                weak_fixes,
             }),
             message: None,
         }))
@@ -531,4 +640,92 @@ fn offense_of(team: &[&Pokemon]) -> OffenseItem {
         uncovered,
         members,
     }
+}
+
+fn class_name(class: DamageClass) -> &'static str {
+    match class {
+        DamageClass::Physical => "physical",
+        DamageClass::Special => "special",
+        DamageClass::Status => "status",
+    }
+}
+
+/// 포켓몬이 배울 수 있는 기술을 타입별로 묶는다. 자속 타입이 먼저, 그다음 피해를 주는 기술이 많은 타입 순이다.
+/// 한 타입 안에서는 피해를 주는 기술을 위력이 큰 순으로, 변화기는 그 뒤에 이름 순으로 둔다.
+fn moves_of(pokemon: &Pokemon) -> PokemonMovesData {
+    let own = pokemon.types();
+    let mut groups: Vec<(Type, Vec<LearnMoveItem>)> = Vec::new();
+    for (m, learn) in learnable(pokemon.id) {
+        let item = LearnMoveItem {
+            id: m.id,
+            name: m.name.clone(),
+            kind: m.kind.name().to_string(),
+            class: class_name(m.class).to_string(),
+            power: m.power,
+            accuracy: m.accuracy,
+            pp: m.pp,
+            level: learn.level,
+            machine: learn.machine.then(|| m.machine.clone()).flatten(),
+        };
+        match groups.iter_mut().find(|(t, _)| *t == m.kind) {
+            Some((_, list)) => list.push(item),
+            None => groups.push((m.kind, vec![item])),
+        }
+    }
+    let is_damaging = |m: &LearnMoveItem| m.class != "status" && m.power.unwrap_or(0) > 0;
+    for (_, list) in &mut groups {
+        list.sort_by(|a, b| {
+            is_damaging(b)
+                .cmp(&is_damaging(a))
+                .then(b.power.unwrap_or(0).cmp(&a.power.unwrap_or(0)))
+                .then(a.name.cmp(&b.name))
+        });
+    }
+    let mut groups: Vec<MoveTypeGroup> = groups
+        .into_iter()
+        .map(|(t, moves)| MoveTypeGroup {
+            kind: t.name().to_string(),
+            own: own.contains(&t),
+            damaging: moves.iter().filter(|m| is_damaging(m)).count() as u32,
+            moves,
+        })
+        .collect();
+    groups.sort_by_key(|g| (Reverse(g.own), Reverse(g.damaging)));
+    PokemonMovesData {
+        pokemon_id: pokemon.id,
+        groups,
+    }
+}
+
+/// 6마리 팀에서 위험 타입마다 "그 타입에 약한 팀원을 이 타입 조합의 포켓몬으로 바꾸면 보완된다"를 모은다.
+/// 점수가 아니라 약점으로만 고른다. 위험 타입은 점수가 낮은 순, 팀원은 각자 최선의 교체가 좋은 순이고,
+/// 팀원마다 조합은 `limit`개까지 싣는다.
+fn weak_fixes_of(team: &[&Pokemon], limit: usize) -> Vec<WeakFixItem> {
+    recommend_weak_fixes(team, pokedex())
+        .into_iter()
+        .map(|f| WeakFixItem {
+            weak_type: f.weak_type.name().to_string(),
+            weak_members: f.weak_members.iter().map(|p| p.id).collect(),
+            members: f
+                .members
+                .into_iter()
+                .map(|m| WeakFixMember {
+                    remove: m.out.into(),
+                    options: m
+                        .options
+                        .into_iter()
+                        .take(limit)
+                        .map(|o| WeakFixOption {
+                            types: o.shape.iter().map(|t| t.name().to_string()).collect(),
+                            pokemon: o.candidates.iter().map(|p| (*p).into()).collect(),
+                            weak_after: o.weak_after,
+                            spot_count: o.spot_count as u32,
+                            fills: o.fills.iter().map(|t| t.name().to_string()).collect(),
+                            opens: o.opens.iter().map(|t| t.name().to_string()).collect(),
+                        })
+                        .collect(),
+                })
+                .collect(),
+        })
+        .collect()
 }

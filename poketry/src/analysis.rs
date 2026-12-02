@@ -98,6 +98,15 @@ pub fn team_weakness(team: &[&Pokemon]) -> Vec<Weakness> {
     weakness_of(&weakness)
 }
 
+/// 약점인 팀원 수에서 그 타입을 반감·무효로 받아 줄 팀원 수를 뺀 값(0 아래는 0)을 모든 타입에 대해 더한 것.
+/// 약점이 겹쳐도 받아 줄 팀원이 있으면 작고, 받아 줄 팀원 없이 약한 팀원이 많을수록 크다. 점수를 쓰지 않고 팀원 수로만 센다.
+pub fn uncovered_weakness(weaknesses: &[Weakness]) -> i32 {
+    weaknesses
+        .iter()
+        .map(|w| (w.weak_count as i32 - (w.resist_count + w.immune_count) as i32).max(0))
+        .sum()
+}
+
 pub fn weak_spot(weaknesses: &[Weakness]) -> Vec<Type> {
     let mut result: Vec<Type> = Vec::new();
 
@@ -190,7 +199,11 @@ fn type_shapes<'p>(pokemons: impl IntoIterator<Item = &'p Pokemon>) -> Vec<Vec<T
 
 fn team_key(members: &[Vec<Type>]) -> (usize, i32) {
     let weaknesses = weakness_of(members);
-    (weak_spot(&weaknesses).len(), -team_score(&weaknesses))
+    // 위험 타입 수가 같으면 받아 줄 팀원이 없는 약점이 적은 쪽을 고른다(점수가 아니라 약점으로 고른다).
+    (
+        weak_spot(&weaknesses).len(),
+        uncovered_weakness(&weaknesses),
+    )
 }
 
 pub fn recommend_slots<'a>(team: &[&Pokemon], pokedex: &'a [Pokemon]) -> SlotPlan<'a> {
@@ -655,8 +668,8 @@ mod tests {
         let plan = recommend_slots(&team, pokedex());
         let slot = &plan.slots[0];
 
-        assert_eq!(slot.slot_types, vec![Type::Grass, Type::Poison]);
-        assert_eq!(slot.covers, vec![Type::Electric, Type::Fighting]);
+        assert_eq!(slot.slot_types, vec![Type::Grass]);
+        assert_eq!(slot.covers, vec![Type::Electric]);
         assert_eq!(slot.spot_increase_if_removed, 0);
     }
 

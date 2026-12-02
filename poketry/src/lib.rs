@@ -1,5 +1,6 @@
 pub mod analysis;
 pub mod evolution;
+pub mod fix;
 pub mod moves;
 pub mod offense;
 pub mod pokemon;
@@ -11,6 +12,7 @@ pub use analysis::{
     weakness_of,
 };
 pub use evolution::{EvolutionNode, chain_of, evolutions};
+pub use fix::{FixMember, FixOption, WeakFix, recommend_weak_fixes};
 pub use moves::{DamageClass, Learn, Move, find_move, learnable, learnset, moves};
 pub use offense::{
     Coverage, Defender, best_multiplier, candidates, coverage_of, defenders, recommend_moves,
