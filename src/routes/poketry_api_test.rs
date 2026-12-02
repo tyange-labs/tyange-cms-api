@@ -360,3 +360,44 @@ async fn a_move_that_a_machine_teaches_reports_its_machine() {
             .all(|m| m["level"].is_number() || m["machine"].is_string())
     );
 }
+
+#[tokio::test]
+async fn analysis_includes_matchups_against_dex_type_combos() {
+    let (status, body) = analyze(json!(["리자몽", "가디안", "루카리오"])).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let m = &data["matchups"];
+    let total = m["total_weight"].as_u64().unwrap();
+    assert!(total > 100);
+    assert_eq!(
+        m["advantage_weight"].as_u64().unwrap()
+            + m["even_weight"].as_u64().unwrap()
+            + m["danger_weight"].as_u64().unwrap(),
+        total
+    );
+    let team_ids: Vec<u64> = data["team"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_u64().unwrap())
+        .collect();
+
+    let danger = m["danger"].as_array().unwrap();
+    assert!(!danger.is_empty() && danger.len() <= 8);
+    let mut previous = (usize::MAX, u64::MAX);
+    for d in danger {
+        let threatened = d["threatened"].as_array().unwrap();
+        assert!(
+            threatened.len() * 2 >= team_ids.len(),
+            "위험한 상대는 팀의 절반 이상이 약하다: {d}"
+        );
+        assert!(threatened.iter().all(|id| team_ids.contains(&id.as_u64().unwrap())));
+        let key = (threatened.len(), d["weight"].as_u64().unwrap());
+        assert!(key <= previous, "위협받는 팀원이 많은 순, 같으면 마릿수 순");
+        previous = key;
+    }
+    for a in m["advantage"].as_array().unwrap() {
+        assert_eq!(a["we_hit"], json!(true));
+        assert_eq!(a["threatened"], json!([]));
+    }
+}
