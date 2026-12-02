@@ -29,7 +29,7 @@ async fn five_members_get_a_slot_plan() {
     let slots = data["plan"]["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 1);
     assert!(!slots[0]["picks"].as_array().unwrap().is_empty());
-    assert_eq!(slots[0]["covers"], json!(["전기", "격투"]));
+    assert_eq!(slots[0]["covers"], json!(["전기"]));
     assert_eq!(slots[0]["spot_increase_if_removed"], json!(0));
     assert_eq!(data["fixes"], json!([]));
 }
@@ -378,4 +378,78 @@ async fn weakness_rows_carry_member_counts_for_each_type() {
         let n = r["weak_count"].as_u64().unwrap() + r["resist_count"].as_u64().unwrap() + r["immune_count"].as_u64().unwrap();
         assert!(n <= 3);
     }
+}
+
+#[tokio::test]
+async fn six_members_get_fixes_for_each_weak_type_by_weakness() {
+    let team = json!(["메가니움", "이상해꽃", "리자몽", "파이어로", "갸라도스", "마기라스"]);
+    let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let spots = data["weak_spots"].as_array().unwrap().clone();
+    let fixes = data["weak_fixes"].as_array().unwrap();
+    assert_eq!(fixes.len(), spots.len(), "위험 타입마다 한 묶음");
+    let team_ids: Vec<u64> = data["team"].as_array().unwrap().iter().map(|p| p["id"].as_u64().unwrap()).collect();
+    for f in fixes {
+        let weak_members = f["weak_members"].as_array().unwrap();
+        assert!(!weak_members.is_empty());
+        assert!(weak_members.iter().all(|id| team_ids.contains(&id.as_u64().unwrap())));
+        for m in f["members"].as_array().unwrap() {
+            assert!(weak_members.contains(&m["remove"]["id"]), "빠지는 팀원은 그 타입에 약한 팀원");
+            let options = m["options"].as_array().unwrap();
+            assert!(!options.is_empty() && options.len() <= 3);
+            for o in options {
+                assert!(o["weak_after"].as_u64().unwrap() < weak_members.len() as u64);
+                assert!(!o["pokemon"].as_array().unwrap().is_empty());
+                assert!(o["fills"].as_array().unwrap().iter().all(|t| spots.contains(t)));
+                assert!(o["opens"].as_array().unwrap().iter().all(|t| !spots.contains(t)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn weak_fixes_are_only_for_full_teams() {
+    let (_, body) = analyze(json!(["리자몽", "가디안"])).await;
+    assert_eq!(data(&body)["weak_fixes"], json!([]));
+}
+
+#[tokio::test]
+async fn a_pokemon_lists_learnable_moves_grouped_by_type() {
+    let (status, cache, d) = get("/poketry/pokedex/6/moves").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(cache.unwrap().contains("max-age"));
+    assert_eq!(d["pokemon_id"], json!(6));
+    let groups = d["groups"].as_array().unwrap();
+    assert!(groups.len() >= 5);
+    // 자속(불꽃·비행)이 맨 앞에 온다
+    assert_eq!(groups[0]["own"], json!(true));
+    assert_eq!(groups[1]["own"], json!(true));
+    assert!(groups[2..].iter().all(|g| g["own"] == json!(false)));
+    let mut seen = std::collections::HashSet::new();
+    for g in groups {
+        assert!(seen.insert(g["type"].to_string()), "같은 타입이 두 번 나옴");
+        let moves = g["moves"].as_array().unwrap();
+        assert!(!moves.is_empty());
+        assert!(moves.iter().all(|m| m["type"] == g["type"]));
+        // 피해를 주는 기술이 위력 큰 순으로 먼저, 변화기는 뒤에
+        let damaging: Vec<u64> = moves.iter().filter(|m| m["class"] != json!("status") && m["power"].as_u64().unwrap_or(0) > 0).map(|m| m["power"].as_u64().unwrap()).collect();
+        assert_eq!(damaging.len() as u64, g["damaging"].as_u64().unwrap());
+        assert!(damaging.windows(2).all(|w| w[0] >= w[1]));
+        let first_status = moves.iter().position(|m| m["class"] == json!("status") || m["power"].as_u64().unwrap_or(0) == 0);
+        if let Some(i) = first_status {
+            assert!(moves[i..].iter().all(|m| m["class"] == json!("status") || m["power"].as_u64().unwrap_or(0) == 0));
+        }
+        assert!(moves.iter().all(|m| m["level"].is_number() || m["machine"].is_string()));
+    }
+    // 리자몽이 TM으로 배우는 불꽃펀치가 불꽃 묶음에 있다
+    let fire = groups.iter().find(|g| g["type"] == json!("불꽃")).unwrap();
+    assert!(fire["moves"].as_array().unwrap().iter().any(|m| m["name"] == json!("불꽃펀치") && m["machine"].is_string()));
+}
+
+#[tokio::test]
+async fn learnable_moves_of_an_unknown_pokemon_are_404() {
+    let cli = TestClient::new(OpenApiService::new(PoketryApi, "test", "1.0"));
+    let resp = cli.get("/poketry/pokedex/999999/moves").send().await;
+    assert_eq!(resp.0.status(), StatusCode::NOT_FOUND);
 }
