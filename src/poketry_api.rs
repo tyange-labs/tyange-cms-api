@@ -113,8 +113,10 @@ pub struct WeakFixMember {
 #[derive(Debug, Object)]
 #[oai(rename_all = "snake_case")]
 pub struct WeakFixItem {
-    /// 위험 타입(점수가 낮은 순으로 나열).
+    /// 보완할 타입. 위험 타입이 먼저, 이어서 주의 타입(최대 4개).
     pub weak_type: String,
+    /// 위험 타입이면 true, 주의 타입이면 false.
+    pub danger: bool,
     /// 그 타입에 약점(2배 이상)인 팀원(포켓몬 id).
     pub weak_members: Vec<u32>,
     pub members: Vec<WeakFixMember>,
@@ -721,6 +723,7 @@ fn weak_fixes_of(team: &[&Pokemon], limit: usize) -> Vec<WeakFixItem> {
         .into_iter()
         .map(|f| WeakFixItem {
             weak_type: f.weak_type.name().to_string(),
+            danger: f.danger,
             weak_members: f.weak_members.iter().map(|p| p.id).collect(),
             members: f
                 .members
