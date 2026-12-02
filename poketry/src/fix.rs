@@ -1,6 +1,6 @@
 use crate::analysis::{multiplier_for, team_weakness, uncovered_weakness, weak_spot};
 use crate::pokemon::Pokemon;
-use crate::types::Type;
+use crate::types::{Type, effectiveness};
 
 /// 한 약점 타입을 보완하려고 팀원 한 명을 같은 타입 조합의 포켓몬들로 바꾸는 선택지.
 #[derive(Debug, Clone)]
@@ -19,6 +19,19 @@ pub struct FixOption<'a> {
     pub fills: Vec<Type>,
     /// 지금은 아닌데 바꾸면 새로 위험해지는 타입.
     pub opens: Vec<Type>,
+    /// 들어오는 타입 조합 중 그 위험 타입을 반감 이하로 받아 주는 타입(나머지 타입은 막는 데 도움이 안 된다).
+    pub resisting: Vec<Type>,
+    /// 그 위험 타입에 대한 이 조합의 배율(0, ¼, ½).
+    pub multiplier: f32,
+    /// 이 조합이 2배 이상으로 맞는 공격 타입과 배율(심한 순). 새 포켓몬이 가져오는 약점이다.
+    pub shape_weak: Vec<(Type, f32)>,
+}
+
+impl FixOption<'_> {
+    /// 이 조합이 4배로 맞는 공격 타입 수.
+    pub fn quad_weak(&self) -> usize {
+        self.shape_weak.iter().filter(|(_, m)| *m >= 4.0).count()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +108,19 @@ pub fn recommend_weak_fixes<'a>(team: &[&'a Pokemon], pokedex: &'a [Pokemon]) ->
                     .count() as u32;
                 let mut candidates = candidates.clone();
                 candidates.sort_by_key(|p| std::cmp::Reverse(p.capture_rate));
+                let resisting: Vec<Type> = shape
+                    .iter()
+                    .copied()
+                    .filter(|&t| effectiveness(weak_type, t) < 1.0)
+                    .collect();
+                let mut shape_weak: Vec<(Type, f32)> = Type::ALL
+                    .iter()
+                    .filter_map(|&a| {
+                        let m = multiplier_for(a, shape);
+                        (m >= 2.0).then_some((a, m))
+                    })
+                    .collect();
+                shape_weak.sort_by(|a, b| b.1.total_cmp(&a.1));
                 options.push(FixOption {
                     shape: shape.clone(),
                     candidates,
@@ -111,9 +137,23 @@ pub fn recommend_weak_fixes<'a>(team: &[&'a Pokemon], pokedex: &'a [Pokemon]) ->
                         .copied()
                         .filter(|t| !current_spots.contains(t))
                         .collect(),
+                    resisting,
+                    multiplier: multiplier_for(weak_type, shape),
+                    shape_weak,
                 });
             }
-            options.sort_by_key(|o| (o.spot_count, o.uncovered, o.opens.len()));
+            // 위험 타입 수가 같으면 4배로 맞는 약점이 없는 조합을 앞에 둔다(4배 약점은 들여오는 큰 부담이라서).
+            // 그다음 받아 줄 팀원이 없는 약점, 새 위험, 막는 데 도움이 안 되는 군더더기 타입이 적은 순이다.
+            // 예: 불꽃에 4배인 벌레/강철보다 강철 단일이나 강철/페어리가 앞.
+            options.sort_by_key(|o| {
+                (
+                    o.spot_count,
+                    o.quad_weak(),
+                    o.uncovered,
+                    o.opens.len(),
+                    o.shape.len() - o.resisting.len(),
+                )
+            });
             if !options.is_empty() {
                 members.push(FixMember {
                     out: team[i],
@@ -179,10 +219,10 @@ mod tests {
                 // 빠지는 팀원은 그 타입에 약한 팀원이다
                 assert!(f.weak_members.iter().any(|p| p.id == m.out.id));
                 assert!(!m.options.is_empty());
-                let keys: Vec<(usize, i32)> = m
+                let keys: Vec<(usize, usize)> = m
                     .options
                     .iter()
-                    .map(|o| (o.spot_count, o.uncovered))
+                    .map(|o| (o.spot_count, o.quad_weak()))
                     .collect();
                 assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
                 for o in &m.options {
@@ -225,5 +265,59 @@ mod tests {
         let fixes = recommend_weak_fixes(&team, pokedex());
         let spots = weak_spot(&team_weakness(&team));
         assert_eq!(fixes.len(), spots.len());
+    }
+
+    #[test]
+    fn 막아_주는_타입과_새_약점을_함께_알려_준다() {
+        let team = team();
+        let fixes = recommend_weak_fixes(&team, pokedex());
+        for f in &fixes {
+            for m in &f.members {
+                for o in &m.options {
+                    assert!(
+                        !o.resisting.is_empty(),
+                        "반감 이하로 받는 타입이 하나는 있다"
+                    );
+                    assert!(
+                        o.resisting
+                            .iter()
+                            .all(|t| o.shape.contains(t) && effectiveness(f.weak_type, *t) < 1.0)
+                    );
+                    assert!(o.multiplier < 1.0);
+                    assert!(o.shape_weak.iter().all(|(_, mult)| *mult >= 2.0));
+                    assert!(o.shape_weak.windows(2).all(|w| w[0].1 >= w[1].1), "심한 순");
+                    for (a, mult) in &o.shape_weak {
+                        assert_eq!(*mult, multiplier_for(*a, &o.shape));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 같은_조건이면_4배_약점과_군더더기_타입이_없는_조합이_앞에_온다() {
+        let team = team();
+        for f in &fixes_of(&team) {
+            for m in &f.members {
+                let keys: Vec<(usize, usize, i32, usize, usize)> = m
+                    .options
+                    .iter()
+                    .map(|o| {
+                        (
+                            o.spot_count,
+                            o.quad_weak(),
+                            o.uncovered,
+                            o.opens.len(),
+                            o.shape.len() - o.resisting.len(),
+                        )
+                    })
+                    .collect();
+                assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{keys:?}");
+            }
+        }
+    }
+
+    fn fixes_of<'a>(team: &[&'a Pokemon]) -> Vec<WeakFix<'a>> {
+        recommend_weak_fixes(team, pokedex())
     }
 }

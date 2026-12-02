@@ -32,6 +32,8 @@ pub struct Weakness {
     pub resist_count: u32,
     /// 이 타입이 아예 안 통하는(0배) 팀원 수.
     pub immune_count: u32,
+    /// 팀원 수(위험 타입 판정에 쓴다).
+    pub team_size: u32,
 }
 
 /// 한 공격 타입의 점수. 실제 대회 팀과 같은 포켓몬을 무작위로 섞은 팀을 가장 잘 가르도록 정한 값이다.
@@ -87,6 +89,7 @@ pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
             weak4_count,
             resist_count,
             immune_count,
+            team_size: members.len() as u32,
         });
     }
 
@@ -107,16 +110,27 @@ pub fn uncovered_weakness(weaknesses: &[Weakness]) -> i32 {
         .sum()
 }
 
+/// 위험 타입인가. 팀원 수로만 판정한다(점수는 쓰지 않는다).
+/// 약점인 팀원이 2명 이상이고, 팀의 절반 이상이며, 그 타입을 받아 줄 팀원(반감·무효)보다 많을 때다.
+/// 예: 6마리 팀에서 약점 3명·받아 줄 팀원 2명이면 위험, 약점 3명·받아 줄 팀원 3명이면 위험이 아니다(주의).
+pub fn is_danger(w: &Weakness) -> bool {
+    w.weak_count >= 2
+        && w.weak_count * 2 >= w.team_size
+        && w.weak_count > w.resist_count + w.immune_count
+}
+
+/// 위험은 아니지만 약점인 팀원이 2명 이상인 타입(주의).
+pub fn is_caution(w: &Weakness) -> bool {
+    !is_danger(w) && w.weak_count >= 2
+}
+
+/// 위험 타입(약점)을 나열한다. 기준은 `is_danger`.
 pub fn weak_spot(weaknesses: &[Weakness]) -> Vec<Type> {
-    let mut result: Vec<Type> = Vec::new();
-
-    for weakness in weaknesses {
-        if weakness.points < 0 {
-            result.push(weakness.attack_type);
-        }
-    }
-
-    result
+    weaknesses
+        .iter()
+        .filter(|w| is_danger(w))
+        .map(|w| w.attack_type)
+        .collect()
 }
 
 pub fn team_score(weakness: &[Weakness]) -> i32 {
@@ -466,7 +480,38 @@ mod tests {
             (ice.weak_weight, ice.resist_weight, ice.points),
             (3, 3, -20)
         );
-        assert!(weak_spot(&three).contains(&Type::Ice));
+        // 개수로만 판정한다: 약점 3명이어도 받아 줄 팀원이 3명이면 위험이 아니라 주의다.
+        assert!(!weak_spot(&three).contains(&Type::Ice));
+        assert!(is_caution(ice) && !is_danger(ice));
+    }
+
+    #[test]
+    fn 위험_타입은_약점이_둘_이상이고_절반_이상이며_받아_줄_팀원보다_많을_때다() {
+        let w = |weak: u32, resist: u32, immune: u32, size: u32| Weakness {
+            attack_type: Type::Fire,
+            resist_weight: 0,
+            weak_weight: 0,
+            points: 0,
+            weak_count: weak,
+            weak4_count: 0,
+            resist_count: resist,
+            immune_count: immune,
+            team_size: size,
+        };
+        // 6마리 팀
+        assert!(is_danger(&w(3, 2, 0, 6)), "약점 3명·받아 줄 팀원 2명");
+        assert!(is_danger(&w(3, 1, 1, 6)), "무효도 받아 줄 팀원으로 센다");
+        assert!(!is_danger(&w(3, 3, 0, 6)) && is_caution(&w(3, 3, 0, 6)));
+        assert!(!is_danger(&w(2, 0, 0, 6)), "6마리 중 2명은 절반 미만");
+        assert!(is_caution(&w(2, 0, 0, 6)));
+        assert!(!is_danger(&w(1, 0, 0, 6)) && !is_caution(&w(1, 0, 0, 6)));
+        // 작은 팀: 절반 이상이면 2명부터 위험
+        assert!(is_danger(&w(2, 0, 0, 3)));
+        assert!(is_danger(&w(2, 1, 0, 3)));
+        assert!(!is_danger(&w(2, 2, 0, 3)));
+        assert!(is_danger(&w(2, 0, 0, 2)));
+        // 한 마리뿐인 팀에는 위험 타입이 없다
+        assert!(!is_danger(&w(1, 0, 0, 1)));
     }
 
     #[test]
@@ -664,13 +709,13 @@ mod tests {
 
     #[test]
     fn 자리마다_막아_주는_약점과_빼면_늘어나는_구멍_수를_붙인다() {
-        let team = find_team(&["리자몽", "가디안", "루카리오", "갸라도스", "마기라스"]).unwrap();
+        let team = find_team(&["메가니움", "이상해꽃", "리자몽", "파이어로", "갸라도스"]).unwrap();
         let plan = recommend_slots(&team, pokedex());
         let slot = &plan.slots[0];
 
-        assert_eq!(slot.slot_types, vec![Type::Grass]);
-        assert_eq!(slot.covers, vec![Type::Electric]);
-        assert_eq!(slot.spot_increase_if_removed, 0);
+        assert_eq!(slot.slot_types, vec![Type::Ground, Type::Steel]);
+        assert_eq!(slot.covers, vec![Type::Electric, Type::Rock]);
+        assert_eq!(slot.spot_increase_if_removed, 1);
     }
 
     #[test]
@@ -738,12 +783,12 @@ mod tests {
     #[test]
     fn 약점_타입마다_그_타입을_견디는_교체만_추천한다() {
         let team = find_team(&[
+            "메가니움",
+            "이상해꽃",
             "리자몽",
-            "가디안",
-            "루카리오",
+            "파이어로",
             "갸라도스",
             "마기라스",
-            "님피아",
         ])
         .unwrap();
         let spots = weak_spot(&team_weakness(&team));
