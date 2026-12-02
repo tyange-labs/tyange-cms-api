@@ -34,6 +34,14 @@ pub struct WeaknessRow {
     pub resist_weight: i32,
     /// 이 공격 타입의 점수(음수면 약점). 팀 점수는 18개 타입 점수의 합이다.
     pub points: i32,
+    /// 이 타입에 2배 이상으로 맞는 팀원 수(4배도 한 명).
+    pub weak_count: u32,
+    /// 이 타입에 4배로 맞는 팀원 수(`weak_count`에 포함).
+    pub weak4_count: u32,
+    /// 이 타입을 반감 이하로 받는 팀원 수(무효는 따로).
+    pub resist_count: u32,
+    /// 이 타입이 안 통하는(무효) 팀원 수.
+    pub immune_count: u32,
 }
 
 #[derive(Debug, Object)]
@@ -247,6 +255,10 @@ impl From<&poketry::Weakness> for WeaknessRow {
             weak_weight: w.weak_weight,
             resist_weight: w.resist_weight,
             points: w.points,
+            weak_count: w.weak_count,
+            weak4_count: w.weak4_count,
+            resist_count: w.resist_count,
+            immune_count: w.immune_count,
         }
     }
 }

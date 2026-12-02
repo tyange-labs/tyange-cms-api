@@ -24,6 +24,14 @@ pub struct Weakness {
     pub resist_weight: i32,
     pub weak_weight: i32,
     pub points: i32,
+    /// 이 타입에 2배 이상으로 맞는 팀원 수(4배도 한 명으로 센다).
+    pub weak_count: u32,
+    /// 이 타입에 4배로 맞는 팀원 수(`weak_count`에 포함).
+    pub weak4_count: u32,
+    /// 이 타입을 반감 이하(½·¼)로 받는 팀원 수(무효는 따로 센다).
+    pub resist_count: u32,
+    /// 이 타입이 아예 안 통하는(0배) 팀원 수.
+    pub immune_count: u32,
 }
 
 /// 한 공격 타입의 점수. 실제 대회 팀과 같은 포켓몬을 무작위로 섞은 팀을 가장 잘 가르도록 정한 값이다.
@@ -47,19 +55,26 @@ pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
     for attack in Type::ALL {
         let mut weak = 0;
         let mut resist = 0;
+        let (mut weak_count, mut weak4_count, mut resist_count, mut immune_count) = (0, 0, 0, 0);
 
         for types in members {
             let m = multiplier_for(attack, types);
             if m >= 4.0 {
                 weak += 2;
+                weak_count += 1;
+                weak4_count += 1;
             } else if m >= 2.0 {
                 weak += 1;
+                weak_count += 1;
             } else if m == 0.0 {
                 resist += 2;
+                immune_count += 1;
             } else if m <= 0.25 {
                 resist += 2;
+                resist_count += 1;
             } else if m < 1.0 {
                 resist += 1;
+                resist_count += 1;
             }
         }
 
@@ -68,6 +83,10 @@ pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
             weak_weight: weak,
             resist_weight: resist,
             points: type_points(weak, resist),
+            weak_count,
+            weak4_count,
+            resist_count,
+            immune_count,
         });
     }
 
@@ -451,6 +470,32 @@ mod tests {
         let dup = with(vec![Type::Fire, Type::Flying]);
         let diverse = with(vec![Type::Steel, Type::Fairy]);
         assert!(dup < diverse, "겹침 {dup} 다양 {diverse}");
+    }
+
+    #[test]
+    fn 타입마다_약점_반감_무효인_팀원_수를_센다() {
+        // 리자몽(불꽃/비행)·갸라도스(물/비행)·루카리오(격투/강철)
+        let members = vec![
+            vec![Type::Fire, Type::Flying],
+            vec![Type::Water, Type::Flying],
+            vec![Type::Fighting, Type::Steel],
+        ];
+        let table = weakness_of(&members);
+        let row = |t: Type| {
+            let w = table.iter().find(|w| w.attack_type == t).unwrap();
+            (w.weak_count, w.weak4_count, w.resist_count, w.immune_count)
+        };
+        // 바위: 리자몽 4배, 갸라도스 2배, 루카리오(격투·강철)는 반감 둘이라 ¼
+        assert_eq!(row(Type::Rock), (2, 1, 1, 0));
+        // 땅: 리자몽·갸라도스는 비행이라 무효, 루카리오는 2배
+        assert_eq!(row(Type::Ground), (1, 0, 0, 2));
+        // 전기: 리자몽 2배, 갸라도스 4배, 루카리오는 등배
+        assert_eq!(row(Type::Electric), (2, 1, 0, 0));
+        // 모든 타입에서 인원 수는 팀 크기를 넘지 않고, 가중치와 어긋나지 않는다.
+        for w in &table {
+            assert!((w.weak_count + w.resist_count + w.immune_count) as usize <= members.len());
+            assert_eq!(w.weak_weight as u32, w.weak_count + w.weak4_count);
+        }
     }
 
     #[test]
