@@ -1,4 +1,9 @@
-use crate::analysis::{multiplier_for, team_weakness, uncovered_weakness, weak_spot};
+use crate::analysis::{
+    Weakness, is_caution, multiplier_for, team_weakness, uncovered_weakness, weak_spot,
+};
+
+/// 한 번에 보여 줄 보완 대상 타입의 최대 개수(위험 → 주의 순으로 채운다).
+pub const MAX_TARGETS: usize = 4;
 use crate::pokemon::Pokemon;
 use crate::types::{Type, effectiveness};
 
@@ -46,6 +51,8 @@ pub struct FixMember<'a> {
 #[derive(Debug, Clone)]
 pub struct WeakFix<'a> {
     pub weak_type: Type,
+    /// 위험 타입이면 true, 주의 타입(약점 2명 이상 또는 4배 약점)이면 false.
+    pub danger: bool,
     /// 그 타입에 약점(2배 이상)인 팀원.
     pub weak_members: Vec<&'a Pokemon>,
     pub members: Vec<FixMember<'a>>,
@@ -71,6 +78,21 @@ pub fn recommend_weak_fixes<'a>(team: &[&'a Pokemon], pokedex: &'a [Pokemon]) ->
             .find(|w| w.attack_type == *t)
             .map_or(0, |w| w.points)
     });
+    // 보완 대상: 위험 타입 먼저, 이어서 주의 타입(4배 약점 → 약점 많은 순 → 받아 줄 팀원 적은 순). 최대 MAX_TARGETS개.
+    let mut cautions: Vec<&Weakness> = table.iter().filter(|w| is_caution(w)).collect();
+    cautions.sort_by_key(|w| {
+        (
+            std::cmp::Reverse(w.weak4_count),
+            std::cmp::Reverse(w.weak_count),
+            w.resist_count + w.immune_count,
+        )
+    });
+    let targets: Vec<(Type, bool)> = spots
+        .iter()
+        .map(|&t| (t, true))
+        .chain(cautions.iter().map(|w| (w.attack_type, false)))
+        .take(MAX_TARGETS)
+        .collect();
 
     let mut shapes: Vec<(Vec<Type>, Vec<&'a Pokemon>)> = Vec::new();
     for p in pokedex
@@ -87,7 +109,7 @@ pub fn recommend_weak_fixes<'a>(team: &[&'a Pokemon], pokedex: &'a [Pokemon]) ->
     let current_spots = spots.clone();
 
     let mut fixes = Vec::new();
-    for &weak_type in &spots {
+    for &(weak_type, danger) in &targets {
         let weak_idx: Vec<usize> = base
             .iter()
             .enumerate()
@@ -173,6 +195,7 @@ pub fn recommend_weak_fixes<'a>(team: &[&'a Pokemon], pokedex: &'a [Pokemon]) ->
         });
         fixes.push(WeakFix {
             weak_type,
+            danger,
             weak_members: weak_idx.iter().map(|&i| team[i]).collect(),
             members,
         });

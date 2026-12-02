@@ -388,7 +388,13 @@ async fn six_members_get_fixes_for_each_weak_type_by_weakness() {
     let data = data(&body);
     let spots = data["weak_spots"].as_array().unwrap().clone();
     let fixes = data["weak_fixes"].as_array().unwrap();
-    assert_eq!(fixes.len(), spots.len(), "위험 타입마다 한 묶음");
+    let dangers: Vec<_> = fixes.iter().filter(|f| f["danger"] == json!(true)).collect();
+    assert_eq!(dangers.len(), spots.len().min(4), "위험 타입마다 한 묶음(최대 4)");
+    assert!(fixes.len() <= 4, "보완 대상은 최대 4개");
+    assert!(
+        fixes.iter().take(dangers.len()).all(|f| f["danger"] == json!(true)),
+        "위험 타입이 먼저, 주의 타입은 그 뒤"
+    );
     let team_ids: Vec<u64> = data["team"].as_array().unwrap().iter().map(|p| p["id"].as_u64().unwrap()).collect();
     for f in fixes {
         let weak_members = f["weak_members"].as_array().unwrap();
@@ -452,6 +458,19 @@ async fn learnable_moves_of_an_unknown_pokemon_are_404() {
     let cli = TestClient::new(OpenApiService::new(PoketryApi, "test", "1.0"));
     let resp = cli.get("/poketry/pokedex/999999/moves").send().await;
     assert_eq!(resp.0.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn teams_without_danger_types_still_get_fixes_for_caution_types() {
+    // 위험 타입이 없는 팀: 주의 타입(약점 2명 이상 또는 4배 약점)이 대상이 된다.
+    let team = json!(["메가니움", "리자몽", "리오르", "악비르", "아쿠스타", "전룡"]);
+    let (status, body) = post(json!({ "names": team, "limit": 2 })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    assert!(data["weak_spots"].as_array().unwrap().is_empty());
+    let fixes = data["weak_fixes"].as_array().unwrap();
+    assert!(!fixes.is_empty() && fixes.len() <= 4);
+    assert!(fixes.iter().all(|f| f["danger"] == json!(false)));
 }
 
 #[tokio::test]
