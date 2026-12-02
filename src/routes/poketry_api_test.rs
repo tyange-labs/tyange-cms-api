@@ -473,6 +473,17 @@ async fn weak_fix_options_say_which_type_resists_and_what_new_weakness_comes() {
         assert!(resisting.iter().all(|t| o["types"].as_array().unwrap().contains(t)));
         assert!(o["multiplier"].as_f64().unwrap() < 1.0);
     }
+    // 조합의 타입마다 배율이 따로 온다(순서는 types 와 같다).
+    for o in options {
+        let effects = o["effects"].as_array().unwrap();
+        let types = o["types"].as_array().unwrap();
+        assert_eq!(effects.len(), types.len());
+        for (e, t) in effects.iter().zip(types) {
+            assert_eq!(&e["type"], t);
+        }
+    }
+    let ste_bug = options.iter().find(|o| o["types"] == json!(["벌레", "강철"])).unwrap();
+    assert_eq!(ste_bug["effects"], json!([{ "type": "벌레", "multiplier": 1.0 }, { "type": "강철", "multiplier": 0.5 }]));
     // 벌레/강철은 강철만 벌레를 막고, 벌레 타입이 붙어서 불꽃에 4배가 된다.
     let steel_bug = options.iter().find(|o| o["types"] == json!(["벌레", "강철"])).unwrap();
     assert_eq!(steel_bug["resisting"], json!(["강철"]));

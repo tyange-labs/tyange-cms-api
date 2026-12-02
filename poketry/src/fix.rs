@@ -23,6 +23,8 @@ pub struct FixOption<'a> {
     pub resisting: Vec<Type>,
     /// 그 위험 타입에 대한 이 조합의 배율(0, ¼, ½).
     pub multiplier: f32,
+    /// 들어오는 조합의 타입마다, 그 위험 타입 공격을 받는 배율(0·½·1·2). 조합의 순서와 같다.
+    pub effects: Vec<(Type, f32)>,
     /// 이 조합이 2배 이상으로 맞는 공격 타입과 배율(심한 순). 새 포켓몬이 가져오는 약점이다.
     pub shape_weak: Vec<(Type, f32)>,
 }
@@ -136,6 +138,10 @@ pub fn recommend_weak_fixes<'a>(team: &[&'a Pokemon], pokedex: &'a [Pokemon]) ->
                         .iter()
                         .copied()
                         .filter(|t| !current_spots.contains(t))
+                        .collect(),
+                    effects: shape
+                        .iter()
+                        .map(|&t| (t, effectiveness(weak_type, t)))
                         .collect(),
                     resisting,
                     multiplier: multiplier_for(weak_type, shape),
@@ -319,5 +325,30 @@ mod tests {
 
     fn fixes_of<'a>(team: &[&'a Pokemon]) -> Vec<WeakFix<'a>> {
         recommend_weak_fixes(team, pokedex())
+    }
+
+    #[test]
+    fn 들어오는_조합의_타입마다_배율을_알려_준다() {
+        let team = team();
+        for f in &recommend_weak_fixes(&team, pokedex()) {
+            for m in &f.members {
+                for o in &m.options {
+                    assert_eq!(
+                        o.effects.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+                        o.shape
+                    );
+                    let product: f32 = o.effects.iter().map(|(_, m)| *m).product();
+                    assert_eq!(product, o.multiplier);
+                    // 반감 이하로 받는 타입이 곧 effects 에서 1보다 작은 타입이다
+                    let below: Vec<Type> = o
+                        .effects
+                        .iter()
+                        .filter(|(_, m)| *m < 1.0)
+                        .map(|(t, _)| *t)
+                        .collect();
+                    assert_eq!(below, o.resisting);
+                }
+            }
+        }
     }
 }
