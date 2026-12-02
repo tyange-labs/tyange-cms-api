@@ -26,13 +26,19 @@ pub struct Weakness {
     pub points: i32,
 }
 
-/// 한 공격 타입의 점수. 팀원이 약할수록 점수가 급격히 깎이고, 견디는 팀원이 늘어도 점수는 서서히 오르다 멈춘다.
-/// 견딤: 처음 2점까지는 점수당 2점, 그다음 2점은 점수당 1점, 4점부터는 더 오르지 않는다(최대 6).
-/// 약함: 1점이면 -2, 2점이면 -6, 3점이면 -12처럼 겹칠수록 더 크게 깎인다(점수 w 에 대해 -w*(w+1)).
-/// 이렇게 하면 비슷한 팀원을 겹쳐 담아도 견딤 점수가 부풀지 않고, 같은 약점이 겹치면 크게 벌점을 받는다.
+/// 한 공격 타입의 점수. 실제 대회 팀과 같은 포켓몬을 무작위로 섞은 팀을 가장 잘 가르도록 정한 값이다.
+/// 견딤: 첫 1점이 +3, 둘째가 +1, 그 뒤는 더 오르지 않는다(최대 4). 받아 줄 팀원이 하나라도 있느냐가 중요해서다.
+/// 약함: 1점이면 -1, 2점이면 -3으로 견딤으로 메울 수 있지만, 3점부터는 점수당 24씩 깎여 어떤 견딤으로도 메울 수 없다.
+/// 한두 마리가 약한 건 괜찮아도 셋이 겹치면(또는 4배와 2배가 겹치면) 그 타입은 늘 구멍이다.
 pub fn type_points(weak_weight: i32, resist_weight: i32) -> i32 {
-    let resist = 2 * resist_weight.min(2) + (resist_weight - 2).clamp(0, 2);
-    resist - weak_weight * (weak_weight + 1)
+    let resist = 3 * resist_weight.clamp(0, 1) + (resist_weight - 1).clamp(0, 1);
+    let weak = match weak_weight {
+        w if w <= 0 => 0,
+        1 => 1,
+        2 => 3,
+        w => 24 * (w - 2),
+    };
+    resist - weak
 }
 
 pub fn weakness_of(members: &[Vec<Type>]) -> Vec<Weakness> {
@@ -389,37 +395,46 @@ mod tests {
     }
 
     #[test]
-    fn 타입_점수는_견딤은_서서히_오르다_멈추고_약함은_겹칠수록_크게_깎인다() {
+    fn 타입_점수는_첫_견딤이_크고_약함은_셋부터_메울_수_없다() {
         assert_eq!(type_points(0, 0), 0);
-        assert_eq!(type_points(0, 1), 2);
+        assert_eq!(type_points(0, 1), 3);
         assert_eq!(type_points(0, 2), 4);
-        assert_eq!(type_points(0, 3), 5);
-        assert_eq!(type_points(0, 4), 6);
-        assert_eq!(type_points(0, 9), 6);
-        assert_eq!(type_points(1, 0), -2);
-        assert_eq!(type_points(2, 0), -6);
-        assert_eq!(type_points(3, 0), -12);
-        assert!(type_points(2, 0) < 2 * type_points(1, 0));
-        assert_eq!(type_points(1, 1), 0);
+        assert_eq!(type_points(0, 9), 4);
+        assert_eq!(type_points(1, 0), -1);
+        assert_eq!(type_points(2, 0), -3);
+        assert_eq!(type_points(3, 0), -24);
+        assert_eq!(type_points(4, 0), -48);
+        assert_eq!(type_points(1, 1), 2);
+        assert_eq!(type_points(2, 1), 0);
+        assert!((0..=12).all(|r| type_points(3, r) < 0));
     }
 
     #[test]
-    fn 같은_약점이_두_명이면_견딤이_둘이어도_약점으로_본다() {
-        let table = weakness_of(&[
+    fn 같은_약점이_둘이면_견딤으로_메우고_셋이면_구멍이다() {
+        let two = weakness_of(&[
             vec![Type::Grass],
             vec![Type::Grass],
             vec![Type::Fire],
             vec![Type::Fire],
         ]);
-        let ice = table.iter().find(|w| w.attack_type == Type::Ice).unwrap();
-        assert_eq!((ice.weak_weight, ice.resist_weight, ice.points), (2, 2, -2));
-        let water = table.iter().find(|w| w.attack_type == Type::Water).unwrap();
+        let ice = two.iter().find(|w| w.attack_type == Type::Ice).unwrap();
+        assert_eq!((ice.weak_weight, ice.resist_weight, ice.points), (2, 2, 1));
+        assert!(!weak_spot(&two).contains(&Type::Ice));
+
+        let three = weakness_of(&[
+            vec![Type::Grass],
+            vec![Type::Grass],
+            vec![Type::Grass],
+            vec![Type::Fire],
+            vec![Type::Fire],
+            vec![Type::Fire],
+        ]);
+        let ice = three.iter().find(|w| w.attack_type == Type::Ice).unwrap();
         assert_eq!(
-            (water.weak_weight, water.resist_weight, water.points),
-            (2, 2, -2)
+            (ice.weak_weight, ice.resist_weight, ice.points),
+            (3, 3, -20)
         );
-        let spots = weak_spot(&table);
-        assert!(spots.contains(&Type::Ice) && spots.contains(&Type::Water));
+        assert!(weak_spot(&three).contains(&Type::Ice));
     }
 
     #[test]
@@ -595,9 +610,9 @@ mod tests {
         let plan = recommend_slots(&team, pokedex());
         let slot = &plan.slots[0];
 
-        assert_eq!(slot.slot_types, vec![Type::Electric, Type::Flying]);
-        assert_eq!(slot.covers, vec![Type::Fighting, Type::Steel]);
-        assert_eq!(slot.spot_increase_if_removed, 1);
+        assert_eq!(slot.slot_types, vec![Type::Grass, Type::Poison]);
+        assert_eq!(slot.covers, vec![Type::Electric, Type::Fighting]);
+        assert_eq!(slot.spot_increase_if_removed, 0);
     }
 
     #[test]
