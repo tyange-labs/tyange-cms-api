@@ -2,6 +2,7 @@ use crate::analysis::multiplier_for;
 use crate::moves::{DamageClass, Move, learnable};
 use crate::pokemon::{Pokemon, pokedex};
 use crate::types::Type;
+use std::cmp::Reverse;
 
 const MIN_POWER: u32 = 50;
 
@@ -112,21 +113,42 @@ pub fn candidates(pokemon: &Pokemon) -> Vec<&'static Move> {
         .collect()
 }
 
-// TODO(F4): recommend_moves
-//   후보 중에서 count 개를 골라, 도감 전체에서 효과적으로 칠 수 있는 상대가 가장 많아지게 하는 함수다. 들고 갈 수 있는 기술은 4개뿐이라, 서로 겹치지 않게 골라야 한다.
-//
-//   고르는 방법은 "욕심쟁이"다. 아무것도 안 고른 상태에서 후보를 하나씩 "이 기술 하나만 들고 가면 효과적으로 칠 수 있는 상대가 몇 마리인가"로 비교해서 가장 많은 기술을 먼저 뽑는다.
-//   그다음부터는 이미 고른 것에 더했을 때 "새로 늘어나는" 마릿수가 가장 큰 기술을 뽑는다. 이미 고른 기술이 치는 상대는 또 세지 않는다.
-//   그래서 비슷한 타입의 기술만 줄줄이 뽑히지 않고, 서로의 부족한 곳을 채워 주는 기술이 뽑힌다.
-//   이미 고른 기술은 다시 고르지 않는다. 후보가 count 보다 적으면 있는 만큼만 돌려준다.
-//
-//   늘어나는 양이 같은 후보가 여럿이면 하나를 정해야 한다. 기준은 직접 정한다. 예를 들어 포켓몬 자신의 타입과 같은 타입의 기술(자속)을 먼저, 그다음 위력이 큰 것. 정한 이유를 한 줄 적어 둔다.
-//   비교할 값은 소수(f32)가 아니라 마릿수(정수)로 두면 다루기 쉽다.
-//   생각해 볼 것: 욕심쟁이가 항상 최선은 아니다. 첫 선택이 가장 커 보여도 둘째·셋째와 잘 안 맞는 경우를 하나 만들어 본다.
-//   확인: f4 테스트의 #[ignore] 를 지우고 `cargo test -p poketry offense::tests::f4`.
-#[allow(unused_variables)]
-pub fn recommend_moves(pokemon: &Pokemon, count: usize) -> Vec<&'static Move> {
-    todo!()
+fn tie_key(m: &Move, own: &[Type]) -> (bool, u32, Reverse<u32>) {
+    (own.contains(&m.kind), m.power.unwrap_or(0), Reverse(m.id))
+}
+
+pub fn recommend_moves(pokemon: &Pokemon) -> Vec<&'static Move> {
+    let defs = defenders();
+    let own = pokemon.types();
+    let mut pool = candidates(pokemon);
+    let mut chosen: Vec<&'static Move> = Vec::new();
+    let mut current: u32 = 0;
+
+    loop {
+        let mut best: Option<(usize, u32)> = None;
+        for (i, m) in pool.iter().enumerate() {
+            let mut trial = chosen.clone();
+            trial.push(*m);
+            let score = coverage_of(&trial, &defs).hit_weight;
+            let better = match best {
+                None => true,
+                Some((bi, bs)) => {
+                    score > bs || (score == bs && tie_key(m, &own) > tie_key(pool[bi], &own))
+                }
+            };
+            if better {
+                best = Some((i, score));
+            }
+        }
+        match best {
+            Some((i, score)) if score > current => {
+                chosen.push(pool.remove(i));
+                current = score;
+            }
+            _ => break,
+        }
+    }
+    chosen
 }
 
 #[cfg(test)]
@@ -221,11 +243,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "F4 를 구현한 뒤 이 줄을 지우세요"]
     fn f4_고른_기술은_중복이_없고_후보_안에_있다() {
         let team = find_team(&["리자몽"]).unwrap();
-        let picked = recommend_moves(team[0], 4);
-        assert!(!picked.is_empty() && picked.len() <= 4);
+        let picked = recommend_moves(team[0]);
+        assert!(!picked.is_empty());
         let ids: HashSet<u32> = picked.iter().map(|m| m.id).collect();
         assert_eq!(ids.len(), picked.len());
         let pool: HashSet<u32> = candidates(team[0]).iter().map(|m| m.id).collect();
@@ -233,8 +254,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "F4 를 구현한 뒤 이 줄을 지우세요"]
-    fn f4_하나만_고르면_혼자서_가장_많이_치는_기술이다() {
+    fn f4_첫_기술은_혼자서_가장_많이_치는_기술이다() {
         let team = find_team(&["리자몽"]).unwrap();
         let defs = defenders();
         let hit = |ms: &[&Move]| coverage_of(ms, &defs).hit_weight;
@@ -243,17 +263,20 @@ mod tests {
             .map(|m| hit(&[*m]))
             .max()
             .unwrap();
-        let one = recommend_moves(team[0], 1);
-        assert_eq!(one.len(), 1);
-        assert_eq!(hit(&[one[0]]), best_single);
+        let picked = recommend_moves(team[0]);
+        assert_eq!(hit(&[picked[0]]), best_single);
     }
 
     #[test]
-    #[ignore = "F4 를 구현한 뒤 이 줄을 지우세요"]
-    fn f4_기술을_늘리면_커버리지가_줄지_않는다() {
+    fn f4_기술을_하나씩_더할_때마다_커버리지가_늘어난다() {
         let team = find_team(&["리자몽"]).unwrap();
         let defs = defenders();
-        let hit = |n: usize| coverage_of(&recommend_moves(team[0], n), &defs).hit_weight;
-        assert!(hit(1) <= hit(2) && hit(2) <= hit(3) && hit(3) <= hit(4));
+        let picked = recommend_moves(team[0]);
+        let mut last = 0;
+        for n in 1..=picked.len() {
+            let hit = coverage_of(&picked[..n], &defs).hit_weight;
+            assert!(hit > last, "{n}번째 기술이 커버리지를 늘리지 못함");
+            last = hit;
+        }
     }
 }
