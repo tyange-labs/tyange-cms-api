@@ -101,27 +101,25 @@ pub fn team_weakness(team: &[&Pokemon]) -> Vec<Weakness> {
     weakness_of(&weakness)
 }
 
-/// 약점인 팀원 수에서 그 타입을 반감·무효로 받아 줄 팀원 수를 뺀 값(0 아래는 0)을 모든 타입에 대해 더한 것.
-/// 약점이 겹쳐도 받아 줄 팀원이 있으면 작고, 받아 줄 팀원 없이 약한 팀원이 많을수록 크다. 점수를 쓰지 않고 팀원 수로만 센다.
+/// 타입별 `약점 가중 − 받아 줌 가중`(0 아래는 0)을 모든 타입에 대해 더한 것.
+/// 가중은 배율의 log2 크기다: 약점 1, 4배 약점 2 / 반감 1, 4배 반감·무효 2. 점수가 아니라 개수 비교의 연장이다.
 pub fn uncovered_weakness(weaknesses: &[Weakness]) -> i32 {
     weaknesses
         .iter()
-        .map(|w| (w.weak_count as i32 - (w.resist_count + w.immune_count) as i32).max(0))
+        .map(|w| (w.weak_weight - w.resist_weight).max(0))
         .sum()
 }
 
-/// 위험 타입인가. 팀원 수로만 판정한다(점수는 쓰지 않는다).
-/// 약점인 팀원이 2명 이상이고, 팀의 절반 이상이며, 그 타입을 받아 줄 팀원(반감·무효)보다 많을 때다.
-/// 예: 6마리 팀에서 약점 3명·받아 줄 팀원 2명이면 위험, 약점 3명·받아 줄 팀원 3명이면 위험이 아니다(주의).
+/// 위험 타입인가. 약점인 팀원이 2명 이상이고 팀의 절반 이상이며,
+/// 약점 가중(2배 1, 4배 2)이 받아 주는 가중(반감 1, 4배 반감·무효 2)보다 클 때다. 점수 대신 이 비교만 쓴다.
+/// 예: 6마리 팀에서 약점 3명·반감 2명이면 위험, 약점 3명·반감 1명+4배 반감 1명이면 위험이 아니다(주의).
 pub fn is_danger(w: &Weakness) -> bool {
-    w.weak_count >= 2
-        && w.weak_count * 2 >= w.team_size
-        && w.weak_count > w.resist_count + w.immune_count
+    w.weak_count >= 2 && w.weak_count * 2 >= w.team_size && w.weak_weight > w.resist_weight
 }
 
-/// 위험은 아니지만 약점인 팀원이 2명 이상인 타입(주의).
+/// 위험은 아니지만 약점인 팀원이 2명 이상이거나 4배 약점이 있는 타입(주의).
 pub fn is_caution(w: &Weakness) -> bool {
-    !is_danger(w) && w.weak_count >= 2
+    !is_danger(w) && (w.weak_count >= 2 || w.weak4_count >= 1)
 }
 
 /// 위험 타입(약점)을 나열한다. 기준은 `is_danger`.
@@ -486,32 +484,48 @@ mod tests {
     }
 
     #[test]
-    fn 위험_타입은_약점이_둘_이상이고_절반_이상이며_받아_줄_팀원보다_많을_때다() {
-        let w = |weak: u32, resist: u32, immune: u32, size: u32| Weakness {
-            attack_type: Type::Fire,
-            resist_weight: 0,
-            weak_weight: 0,
-            points: 0,
-            weak_count: weak,
-            weak4_count: 0,
-            resist_count: resist,
-            immune_count: immune,
-            team_size: size,
-        };
+    fn 위험_타입은_약점이_둘_이상이고_절반_이상이며_약점_가중이_받아_주는_가중보다_클_때다() {
+        // (약점, 4배 약점, 반감, 4배 반감, 무효, 팀 크기). 4배는 약점·반감 수에 포함하지 않고 따로 준다.
+        let w =
+            |weak: u32, weak4: u32, resist: u32, resist4: u32, immune: u32, size: u32| Weakness {
+                attack_type: Type::Fire,
+                weak_weight: (weak + 2 * weak4) as i32,
+                resist_weight: (resist + 2 * resist4 + 2 * immune) as i32,
+                points: 0,
+                weak_count: weak + weak4,
+                weak4_count: weak4,
+                resist_count: resist + resist4,
+                immune_count: immune,
+                team_size: size,
+            };
         // 6마리 팀
-        assert!(is_danger(&w(3, 2, 0, 6)), "약점 3명·받아 줄 팀원 2명");
-        assert!(is_danger(&w(3, 1, 1, 6)), "무효도 받아 줄 팀원으로 센다");
-        assert!(!is_danger(&w(3, 3, 0, 6)) && is_caution(&w(3, 3, 0, 6)));
-        assert!(!is_danger(&w(2, 0, 0, 6)), "6마리 중 2명은 절반 미만");
-        assert!(is_caution(&w(2, 0, 0, 6)));
-        assert!(!is_danger(&w(1, 0, 0, 6)) && !is_caution(&w(1, 0, 0, 6)));
+        assert!(is_danger(&w(3, 0, 2, 0, 0, 6)), "약점 3명·반감 2명");
+        assert!(
+            !is_danger(&w(3, 0, 1, 1, 0, 6)) && is_caution(&w(3, 0, 1, 1, 0, 6)),
+            "4배 반감은 둘로 센다"
+        );
+        assert!(
+            is_danger(&w(3, 0, 0, 0, 1, 6)) && !is_danger(&w(3, 0, 1, 0, 1, 6)),
+            "무효는 반감 둘로 센다"
+        );
+        assert!(is_danger(&w(3, 0, 1, 0, 0, 6)));
+        assert!(!is_danger(&w(3, 0, 3, 0, 0, 6)) && is_caution(&w(3, 0, 3, 0, 0, 6)));
+        assert!(
+            is_danger(&w(2, 1, 2, 0, 0, 6)),
+            "4배 약점은 둘로 센다(가중 4 > 2)"
+        );
+        assert!(!is_danger(&w(2, 0, 0, 0, 0, 6)), "6마리 중 2명은 절반 미만");
+        assert!(is_caution(&w(2, 0, 0, 0, 0, 6)));
+        assert!(!is_danger(&w(1, 0, 0, 0, 0, 6)) && !is_caution(&w(1, 0, 0, 0, 0, 6)));
+        // 4배 약점은 혼자여도 주의
+        assert!(is_caution(&w(0, 1, 0, 0, 0, 6)) && !is_danger(&w(0, 1, 0, 0, 0, 6)));
         // 작은 팀: 절반 이상이면 2명부터 위험
-        assert!(is_danger(&w(2, 0, 0, 3)));
-        assert!(is_danger(&w(2, 1, 0, 3)));
-        assert!(!is_danger(&w(2, 2, 0, 3)));
-        assert!(is_danger(&w(2, 0, 0, 2)));
+        assert!(is_danger(&w(2, 0, 0, 0, 0, 3)));
+        assert!(is_danger(&w(2, 0, 1, 0, 0, 3)));
+        assert!(!is_danger(&w(2, 0, 2, 0, 0, 3)));
+        assert!(is_danger(&w(2, 0, 0, 0, 0, 2)));
         // 한 마리뿐인 팀에는 위험 타입이 없다
-        assert!(!is_danger(&w(1, 0, 0, 1)));
+        assert!(!is_danger(&w(1, 0, 0, 0, 0, 1)));
     }
 
     #[test]

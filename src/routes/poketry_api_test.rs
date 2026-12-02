@@ -456,7 +456,7 @@ async fn learnable_moves_of_an_unknown_pokemon_are_404() {
 
 #[tokio::test]
 async fn weak_fix_options_say_which_type_resists_and_what_new_weakness_comes() {
-    let team = json!(["메가니움", "리오르", "악비르", "아쿠스타", "전룡", "리자몽"]);
+    let team = json!(["메가니움", "리오르", "악비르", "아쿠스타", "전룡", "로즈레이드"]);
     let (status, body) = post(json!({ "names": team, "limit": 50 })).await;
     assert_eq!(status, StatusCode::OK);
     let data = data(&body);
