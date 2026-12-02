@@ -73,9 +73,25 @@ pub fn best_multiplier(moves: &[&Move], defender: &[Type]) -> f32 {
 //   배율은 소수(f32)라서 "같다"는 비교(==)는 믿을 수 없다. "2.0 이상인가"로 판단한다.
 //   생각해 볼 것: 무게를 마릿수 그대로 쓰면 포켓몬이 많은 타입 조합이 더 중요해진다. 이게 좋은 점과 아쉬운 점은 무엇일까?
 //   확인: f2 테스트의 #[ignore] 를 지우고 `cargo test -p poketry offense::tests::f2`.
-#[allow(unused_variables)]
 pub fn coverage_of(moves: &[&Move], defenders: &[Defender]) -> Coverage {
-    todo!()
+    let mut hit_weight: u32 = 0;
+    let mut total_weight: u32 = 0;
+    let mut uncovered: Vec<Vec<Type>> = Vec::new();
+
+    for d in defenders {
+        total_weight += d.weight;
+        if best_multiplier(moves, &d.types) >= 2.0 {
+            hit_weight += d.weight;
+        } else {
+            uncovered.push(d.types.clone());
+        }
+    }
+
+    Coverage {
+        hit_weight,
+        total_weight,
+        uncovered,
+    }
 }
 
 // TODO(F3): candidates
@@ -161,7 +177,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "F2 를 구현한 뒤 이 줄을 지우세요"]
     fn f2_효과적으로_칠_수_있는_무게를_센다() {
         let defs = vec![
             Defender {
