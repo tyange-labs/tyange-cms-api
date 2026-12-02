@@ -2,9 +2,9 @@ use poem::http::StatusCode;
 use std::cmp::Reverse;
 use poem_openapi::{payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
 use poketry::{
-    DamageClass, Move, Pokemon, Type, Verdict, coverage_of, defenders, evolutions, find_team,
+    DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
     find_team_by_ids, learnable, pokedex, recommend_fixes, recommend_slots,
-    matchups, recommend_swap, recommend_team_moves, team_score, team_weakness, weak_spot,
+    recommend_swap, recommend_team_moves, team_score, team_weakness, threats, weak_spot,
 };
 
 use crate::models::ApiResponse;
@@ -57,38 +57,29 @@ pub struct AnalyzeResponse {
     pub fixes: Vec<FixItem>,
     pub member_swaps: Vec<MemberSwapsItem>,
     pub offense: OffenseItem,
-    pub matchups: MatchupsItem,
+    pub threats: ThreatsItem,
 }
 
 #[derive(Debug, Object)]
 #[oai(rename_all = "snake_case")]
-pub struct MatchupItem {
-    /// 상대의 타입 조합.
-    pub types: Vec<String>,
-    /// 도감에 이 조합의 포켓몬이 몇 마리인지.
-    pub weight: u32,
-    /// 팀의 기술로 이 상대를 효과적으로(2배 이상) 칠 수 있는가.
-    pub we_hit: bool,
-    /// 상대의 자속 기술에 2배 이상으로 맞는 팀원(포켓몬 id).
+pub struct ThreatItem {
+    /// 공격 타입 한 개 또는 두 개.
+    pub attack: Vec<String>,
+    /// 이 타입들의 기술 중 하나라도 2배 이상으로 맞는 팀원(포켓몬 id).
     pub threatened: Vec<u32>,
-    /// 상대의 자속 기술을 전부 반감 이하로 받는 팀원(포켓몬 id).
+    /// 이 타입들의 기술을 전부 반감 이하로 받는 팀원(포켓몬 id).
     pub resists: Vec<u32>,
+    /// 도감에 이 타입들을 가진 포켓몬 수(두 개면 정확히 그 조합, 한 개면 그 타입 전부).
+    pub dex_weight: u32,
 }
 
 #[derive(Debug, Object)]
 #[oai(rename_all = "snake_case")]
-pub struct MatchupsItem {
-    pub total_weight: u32,
-    /// 유리한 상대(효과적으로 칠 수 있고 자속 기술에 약한 팀원이 없음)의 도감 마릿수.
-    pub advantage_weight: u32,
-    /// 보통인 상대(유리도 위험도 아님)의 도감 마릿수.
-    pub even_weight: u32,
-    /// 위험한 상대(자속 기술에 팀원의 절반 이상이 약함)의 도감 마릿수.
-    pub danger_weight: u32,
-    /// 위협받는 팀원이 많은 순, 같으면 도감 마릿수가 많은 순.
-    pub danger: Vec<MatchupItem>,
-    /// 도감 마릿수가 많은 순.
-    pub advantage: Vec<MatchupItem>,
+pub struct ThreatsItem {
+    /// 팀에 가장 위험한 공격 타입 조합. 위협받는 팀원이 많은 순, 같으면 맞는 정도·도감의 흔한 정도 순.
+    pub danger: Vec<ThreatItem>,
+    /// 팀원 누구도 약하지 않고 받아 내는 팀원이 많은 공격 타입(한 개짜리).
+    pub safe: Vec<ThreatItem>,
 }
 
 #[derive(Debug, Object)]
@@ -219,7 +210,7 @@ const MAX_LIMIT: u32 = 50;
 const MAX_TEAM: usize = 6;
 const MEMBER_MOVES: usize = 4;
 const UNCOVERED_SHOWN: usize = 6;
-const MATCHUPS_SHOWN: usize = 8;
+const THREATS_SHOWN: usize = 6;
 
 impl From<poketry::SlotPlan<'_>> for SlotPlanItem {
     fn from(p: poketry::SlotPlan<'_>) -> Self {
@@ -372,8 +363,8 @@ impl PoketryApi {
             fix.swaps.truncate(limit);
         }
 
-        let (offense, team_moves) = offense_of(&team);
-        let matchups = matchups_of(&team, &team_moves);
+        let offense = offense_of(&team);
+        let threats = threats_of(&team);
 
         Ok(Json(ApiResponse {
             status: true,
@@ -386,7 +377,7 @@ impl PoketryApi {
                 fixes: fixes.into_iter().map(Into::into).collect(),
                 member_swaps,
                 offense,
-                matchups,
+                threats,
             }),
             message: None,
         }))
@@ -484,7 +475,7 @@ fn swaps_by_member(
 /// 팀 전체가 도감을 가장 넓게 치도록 팀원마다 추천 기술(`MEMBER_MOVES`개까지)을 나눠 고르고(팀원끼리 겹치는 기술은 덜 뽑힌다),
 /// 그 기술 전부를 합쳐 팀이 도감을 얼마나 효과적으로 치는지 센다.
 /// 팀 전체 값은 기술이 겹쳐도 한 번만 세고, 못 치는 상대는 마릿수가 많은 타입 조합부터 `UNCOVERED_SHOWN`개만 싣는다.
-fn offense_of(team: &[&Pokemon]) -> (OffenseItem, Vec<&'static Move>) {
+fn offense_of(team: &[&Pokemon]) -> OffenseItem {
     let defs = defenders();
     let mut all: Vec<&'static Move> = Vec::new();
     let members: Vec<MemberMovesItem> = team
@@ -549,53 +540,48 @@ fn offense_of(team: &[&Pokemon]) -> (OffenseItem, Vec<&'static Move>) {
     uncovered.sort_by_key(|u| std::cmp::Reverse(u.weight));
     uncovered.truncate(UNCOVERED_SHOWN);
 
-    let offense = OffenseItem {
+    OffenseItem {
         hit_weight: team_cover.hit_weight,
         total_weight: team_cover.total_weight,
         uncovered,
         members,
-    };
-    (offense, all)
+    }
 }
 
-/// 도감의 상대 타입 조합마다 "우리가 칠 수 있는가"와 "상대 자속 기술에 맞는 팀원이 있는가"로 유리/보통/위험을 가르고,
-/// 위험한 조합과 유리한 조합을 `MATCHUPS_SHOWN`개씩 싣는다(마릿수는 도감 전체 기준).
-fn matchups_of(team: &[&Pokemon], moves: &[&Move]) -> MatchupsItem {
-    let list = matchups(team, moves);
+/// 공격 타입 한 개·두 개 조합이 팀을 얼마나 위협하는지로 "조심할 기술 타입"과 "잘 안 통하는 타입"을 고른다.
+/// 상대가 무엇을 배우는지는 가정하지 않는다(타입 상성만). 두 개짜리가 이미 포함한 한 개짜리는 중복이라 뺀다.
+fn threats_of(team: &[&Pokemon]) -> ThreatsItem {
+    let list = threats(team);
     let ids = |idx: &[usize]| -> Vec<u32> { idx.iter().map(|&i| team[i].id).collect() };
-    let item = |m: &poketry::Matchup| MatchupItem {
-        types: m.types.iter().map(|t| t.name().to_string()).collect(),
-        weight: m.weight,
-        we_hit: m.we_hit,
-        threatened: ids(&m.threatened),
-        resists: ids(&m.resists),
+    let item = |t: &poketry::Threat| ThreatItem {
+        attack: t.attack.iter().map(|a| a.name().to_string()).collect(),
+        threatened: ids(&t.threatened),
+        resists: ids(&t.resists),
+        dex_weight: t.dex_weight,
     };
-    let weight_of = |v: Verdict| -> u32 {
-        list.iter()
-            .filter(|m| m.verdict == v)
-            .map(|m| m.weight)
-            .sum()
-    };
-    let mut danger: Vec<&poketry::Matchup> = list
+
+    let mut danger: Vec<&poketry::Threat> = Vec::new();
+    for t in list.iter().filter(|t| !t.threatened.is_empty()) {
+        if danger.len() == THREATS_SHOWN {
+            break;
+        }
+        let covered_by_pair = t.attack.len() == 1
+            && danger
+                .iter()
+                .any(|d| d.attack.len() == 2 && d.attack.contains(&t.attack[0]));
+        if !covered_by_pair {
+            danger.push(t);
+        }
+    }
+
+    let mut safe: Vec<&poketry::Threat> = list
         .iter()
-        .filter(|m| m.verdict == Verdict::Danger)
+        .filter(|t| t.attack.len() == 1 && t.threatened.is_empty() && !t.resists.is_empty())
         .collect();
-    danger.sort_by_key(|m| (Reverse(m.threatened.len()), Reverse(m.weight)));
-    let mut advantage: Vec<&poketry::Matchup> = list
-        .iter()
-        .filter(|m| m.verdict == Verdict::Advantage)
-        .collect();
-    advantage.sort_by_key(|m| Reverse(m.weight));
-    MatchupsItem {
-        total_weight: list.iter().map(|m| m.weight).sum(),
-        advantage_weight: weight_of(Verdict::Advantage),
-        even_weight: weight_of(Verdict::Even),
-        danger_weight: weight_of(Verdict::Danger),
-        danger: danger.into_iter().take(MATCHUPS_SHOWN).map(item).collect(),
-        advantage: advantage
-            .into_iter()
-            .take(MATCHUPS_SHOWN)
-            .map(item)
-            .collect(),
+    safe.sort_by_key(|t| (Reverse(t.resists.len()), Reverse(t.dex_weight)));
+
+    ThreatsItem {
+        danger: danger.into_iter().map(item).collect(),
+        safe: safe.into_iter().take(THREATS_SHOWN).map(item).collect(),
     }
 }

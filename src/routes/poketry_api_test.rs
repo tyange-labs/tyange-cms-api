@@ -362,19 +362,10 @@ async fn a_move_that_a_machine_teaches_reports_its_machine() {
 }
 
 #[tokio::test]
-async fn analysis_includes_matchups_against_dex_type_combos() {
+async fn analysis_includes_attack_type_threats_to_the_team() {
     let (status, body) = analyze(json!(["리자몽", "가디안", "루카리오"])).await;
     assert_eq!(status, StatusCode::OK);
     let data = data(&body);
-    let m = &data["matchups"];
-    let total = m["total_weight"].as_u64().unwrap();
-    assert!(total > 100);
-    assert_eq!(
-        m["advantage_weight"].as_u64().unwrap()
-            + m["even_weight"].as_u64().unwrap()
-            + m["danger_weight"].as_u64().unwrap(),
-        total
-    );
     let team_ids: Vec<u64> = data["team"]
         .as_array()
         .unwrap()
@@ -382,22 +373,25 @@ async fn analysis_includes_matchups_against_dex_type_combos() {
         .map(|p| p["id"].as_u64().unwrap())
         .collect();
 
-    let danger = m["danger"].as_array().unwrap();
-    assert!(!danger.is_empty() && danger.len() <= 8);
-    let mut previous = (usize::MAX, u64::MAX);
+    let danger = data["threats"]["danger"].as_array().unwrap();
+    assert!(!danger.is_empty() && danger.len() <= 6);
+    let mut previous = usize::MAX;
     for d in danger {
+        let attack = d["attack"].as_array().unwrap();
+        assert!(attack.len() == 1 || attack.len() == 2);
         let threatened = d["threatened"].as_array().unwrap();
-        assert!(
-            threatened.len() * 2 >= team_ids.len(),
-            "위험한 상대는 팀의 절반 이상이 약하다: {d}"
-        );
+        assert!(!threatened.is_empty());
         assert!(threatened.iter().all(|id| team_ids.contains(&id.as_u64().unwrap())));
-        let key = (threatened.len(), d["weight"].as_u64().unwrap());
-        assert!(key <= previous, "위협받는 팀원이 많은 순, 같으면 마릿수 순");
-        previous = key;
+        assert!(threatened.len() <= previous, "위협받는 팀원이 많은 순");
+        previous = threatened.len();
     }
-    for a in m["advantage"].as_array().unwrap() {
-        assert_eq!(a["we_hit"], json!(true));
-        assert_eq!(a["threatened"], json!([]));
+    assert!(danger[0]["threatened"].as_array().unwrap().len() >= 2, "가장 위험한 조합은 둘 이상을 맞힌다");
+
+    let safe = data["threats"]["safe"].as_array().unwrap();
+    assert!(safe.len() <= 6);
+    for s in safe {
+        assert_eq!(s["attack"].as_array().unwrap().len(), 1);
+        assert_eq!(s["threatened"], json!([]));
+        assert!(!s["resists"].as_array().unwrap().is_empty());
     }
 }

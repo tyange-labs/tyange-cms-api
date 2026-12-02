@@ -1,9 +1,9 @@
 pub mod analysis;
 pub mod evolution;
-pub mod matchup;
 pub mod moves;
 pub mod offense;
 pub mod pokemon;
+pub mod threat;
 pub mod types;
 
 pub use analysis::{
@@ -12,7 +12,6 @@ pub use analysis::{
     weakness_of,
 };
 pub use evolution::{EvolutionNode, chain_of, evolutions};
-pub use matchup::{Matchup, Verdict, matchups};
 pub use moves::{DamageClass, Learn, Move, find_move, learnable, learnset, moves};
 pub use offense::{
     Coverage, Defender, best_multiplier, candidates, coverage_of, defenders, recommend_moves,
@@ -22,4 +21,5 @@ pub use pokemon::{
     Pokemon, UnknownPokemon, UnknownPokemonId, find, find_by_id, find_team, find_team_by_ids,
     pokedex,
 };
+pub use threat::{Threat, threats};
 pub use types::{Type, effectiveness};
