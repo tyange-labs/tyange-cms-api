@@ -29,8 +29,8 @@ async fn five_members_get_a_slot_plan() {
     let slots = data["plan"]["slots"].as_array().unwrap();
     assert_eq!(slots.len(), 1);
     assert!(!slots[0]["picks"].as_array().unwrap().is_empty());
-    assert_eq!(slots[0]["covers"], json!(["격투", "강철"]));
-    assert_eq!(slots[0]["spot_increase_if_removed"], json!(1));
+    assert_eq!(slots[0]["covers"], json!(["전기", "격투"]));
+    assert_eq!(slots[0]["spot_increase_if_removed"], json!(0));
     assert_eq!(data["fixes"], json!([]));
 }
 
@@ -252,30 +252,30 @@ async fn a_team_without_weak_spots_still_gets_swaps_that_raise_the_score() {
 
 #[tokio::test]
 async fn six_members_get_type_combo_options_grouped_by_who_leaves() {
-    let team = json!(["메가니움", "리오르", "악비르", "전룡", "아쿠스타", "리자몽"]);
+    let team = json!(["메가니움", "이상해꽃", "리자몽", "파이어로", "갸라도스", "마기라스"]);
     let (status, body) = post(json!({ "names": team, "limit": 3 })).await;
     assert_eq!(status, StatusCode::OK);
     let data = data(&body);
     let spots: Vec<Value> = data["weak_spots"].as_array().unwrap().clone();
     assert_eq!(
         spots,
-        ["물", "풀", "얼음", "비행", "벌레", "바위", "페어리"].map(|t| json!(t))
+        ["물", "전기", "얼음", "바위"].map(|t| json!(t))
     );
 
     let members = data["member_swaps"].as_array().unwrap();
     assert!(members.len() > 1, "{members:?}");
-    assert_eq!(members[0]["remove"]["name"], json!("메가니움"));
+    assert_eq!(members[0]["remove"]["name"], json!("리자몽"));
     let best = &members[0]["options"][0];
-    assert_eq!(best["types"], json!(["비행", "강철"]));
-    assert_eq!(best["spot_count"], json!(4));
-    assert_eq!(best["fills"], json!(["풀", "얼음", "비행", "벌레"]));
+    assert_eq!(best["types"], json!(["물"]));
+    assert_eq!(best["spot_count"], json!(2));
+    assert_eq!(best["fills"], json!(["물", "얼음"]));
     let names: Vec<&str> = best["pokemon"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"아머까오") && names.contains(&"무장조"), "{names:?}");
+    assert!(names.contains(&"빈티나") && names.contains(&"별가사리"), "{names:?}");
 
     let mut seen_members = std::collections::HashSet::new();
     let mut previous_best = (0, i64::MAX);
