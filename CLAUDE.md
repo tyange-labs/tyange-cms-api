@@ -127,6 +127,8 @@ LLM은 이 계산 위에서 역할·후보 판단에만 쓸 계획이라, 먼저
     (둘 다·둘 다 없음 → 400). GUI는 `ids`를 쓸 것(이름은 바뀔 수 있다). id 조회는 poketry `find_team_by_ids`(`UnknownPokemonId`).
   - **같은 포켓몬(같은 id)이 두 번이면 400**(사용자 결정 — 게임은 허용하지만 분석 도구에선 대개 실수이고, 교체 추천이 겹쳐 나온다).
   - `limit`은 빈자리마다 `picks`, 약점마다 `swaps` 개수. 자르는 건 핸들러(`truncate`), DTO `From`은 자르지 않는다.
+  - **타입별 방어 줄 정렬**(2026-12-03, 사용자 요청 — 정렬은 서버에): 요청에 `sort?: "weak" | "strong"`을 더했다(그 밖의 값은 400, 없으면 예전처럼 타입 순서). 순서가 바뀌는 건 `weaknesses` 배열뿐이다.
+    `weak` = 위험 → 주의 → 안정(`is_danger`·`is_caution`), 약점 팀원 많은 순, 받아 줄 팀원 적은 순. `strong` = 반감·무효로 받는 팀원 많은 순, 약점 적은 순, 무효 많은 순. 같으면 타입 순서를 지킨다(`sorted_weakness`).
 - 도감 `poketry/pokemon.json`은 `include_str!`로 내장, `OnceLock`으로 한 번만 파싱.
 - **이름이 아니라 id로 잇는다**(2026-11, 사용자 결정). 이름은 바뀔 수 있어서다 — 메가 42개는 PokeAPI에 한국어 이름이 없어
   `메가메가니움` 같은 대체 이름이고, 공식 이름이 생기면 다음 수집 때 바뀐다. `Pokemon.id`=PokeAPI pokemon id(폼 단위,
