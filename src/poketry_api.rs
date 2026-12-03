@@ -43,6 +43,39 @@ pub struct WeaknessRow {
     pub resist_count: u32,
     /// 이 타입이 안 통하는(무효) 팀원 수.
     pub immune_count: u32,
+    /// 이 타입에 약점(2배 이상)인 팀원의 포켓몬 id. 4배가 먼저 온다(앞의 `weak4_count`명).
+    pub weak_ids: Vec<u32>,
+    /// 이 타입을 반감 이하로 받는 팀원의 포켓몬 id(무효 제외). 4배 반감이 먼저 온다.
+    pub resist_ids: Vec<u32>,
+    /// 이 타입이 안 통하는 팀원의 포켓몬 id.
+    pub immune_ids: Vec<u32>,
+}
+
+/// 타입별 약점·반감·무효인 팀원의 id를 채운다(`weakness_of`는 팀원 이름을 모르므로 응답 단계에서).
+fn weakness_rows(weakness: &[poketry::Weakness], team: &[&Pokemon]) -> Vec<WeaknessRow> {
+    weakness
+        .iter()
+        .map(|w| {
+            let mut row: WeaknessRow = w.into();
+            let mut weak: Vec<(f32, u32)> = Vec::new();
+            let mut resist: Vec<(f32, u32)> = Vec::new();
+            for p in team {
+                let m = poketry::multiplier_for(w.attack_type, &p.types());
+                if m >= 2.0 {
+                    weak.push((m, p.id));
+                } else if m == 0.0 {
+                    row.immune_ids.push(p.id);
+                } else if m < 1.0 {
+                    resist.push((m, p.id));
+                }
+            }
+            weak.sort_by(|a, b| b.0.total_cmp(&a.0));
+            resist.sort_by(|a, b| a.0.total_cmp(&b.0));
+            row.weak_ids = weak.into_iter().map(|x| x.1).collect();
+            row.resist_ids = resist.into_iter().map(|x| x.1).collect();
+            row
+        })
+        .collect()
 }
 
 #[derive(Debug, Object)]
@@ -362,6 +395,9 @@ impl From<&poketry::Weakness> for WeaknessRow {
             weak4_count: w.weak4_count,
             resist_count: w.resist_count,
             immune_count: w.immune_count,
+            weak_ids: Vec::new(),
+            resist_ids: Vec::new(),
+            immune_ids: Vec::new(),
         }
     }
 }
@@ -478,11 +514,12 @@ impl PoketryApi {
             Vec::new()
         };
 
+        let weaknesses = weakness_rows(&weakness, &team);
         Ok(Json(ApiResponse {
             status: true,
             data: Some(AnalyzeResponse {
                 team: team.into_iter().map(Into::into).collect(),
-                weaknesses: weakness.iter().map(Into::into).collect(),
+                weaknesses,
                 weak_spots: spots.iter().map(|t| t.name().to_string()).collect(),
                 score,
                 plan: plan.map(Into::into),
