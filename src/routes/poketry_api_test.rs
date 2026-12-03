@@ -535,3 +535,87 @@ async fn weakness_rows_name_which_members_are_weak_resist_or_immune() {
     assert_eq!(rock["weak_ids"][0], charizard);
     assert_eq!(rock["weak4_count"], json!(1));
 }
+
+fn rows(body: &str) -> Vec<Value> {
+    data(body)["weaknesses"].as_array().unwrap().clone()
+}
+
+fn covered(row: &Value) -> u64 {
+    row["resist_count"].as_u64().unwrap() + row["immune_count"].as_u64().unwrap()
+}
+
+fn types_of(rows: &[Value]) -> Vec<String> {
+    rows.iter().map(|r| r["attack_type"].as_str().unwrap().to_string()).collect()
+}
+
+fn six() -> Value {
+    json!(["메가니움", "이상해꽃", "리자몽", "파이어로", "갸라도스", "마기라스"])
+}
+
+#[tokio::test]
+async fn weak_sort_puts_danger_then_caution_then_the_rest() {
+    let (status, body) = post(json!({ "names": six(), "sort": "weak" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let weak_spots: Vec<String> = data(&body)["weak_spots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap().to_string())
+        .collect();
+    assert!(!weak_spots.is_empty());
+
+    let rows = rows(&body);
+    assert_eq!(rows.len(), 18);
+    let front: Vec<String> = types_of(&rows[..weak_spots.len()]);
+    let mut front_sorted = front.clone();
+    front_sorted.sort();
+    let mut spots_sorted = weak_spots.clone();
+    spots_sorted.sort();
+    assert_eq!(front_sorted, spots_sorted, "위험 타입이 맨 앞에 와야 합니다");
+
+    let tail = &rows[weak_spots.len()..];
+    let weak_counts: Vec<u64> = tail
+        .iter()
+        .filter(|r| r["weak_count"].as_u64().unwrap() >= 2 || r["weak4_count"].as_u64().unwrap() >= 1)
+        .map(|r| r["weak_count"].as_u64().unwrap())
+        .collect();
+    assert!(weak_counts.windows(2).all(|w| w[0] >= w[1]));
+}
+
+#[tokio::test]
+async fn strong_sort_orders_by_how_many_members_take_it_well() {
+    let (status, body) = post(json!({ "names": six(), "sort": "strong" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = rows(&body);
+    assert_eq!(rows.len(), 18);
+    assert!(rows.windows(2).all(|w| covered(&w[0]) >= covered(&w[1])));
+    for w in rows.windows(2) {
+        if covered(&w[0]) == covered(&w[1]) {
+            assert!(w[0]["weak_count"].as_u64() <= w[1]["weak_count"].as_u64());
+        }
+    }
+}
+
+#[tokio::test]
+async fn sort_only_reorders_the_rows() {
+    let (_, plain) = post(json!({ "names": six() })).await;
+    let (_, weak) = post(json!({ "names": six(), "sort": "weak" })).await;
+    let (_, strong) = post(json!({ "names": six(), "sort": "strong" })).await;
+
+    let mut base = types_of(&rows(&plain));
+    base.sort();
+    for body in [&weak, &strong] {
+        let mut got = types_of(&rows(body));
+        got.sort();
+        assert_eq!(got, base);
+    }
+    assert_eq!(data(&plain)["weak_spots"], data(&weak)["weak_spots"]);
+    assert_eq!(data(&plain)["weak_spots"], data(&strong)["weak_spots"]);
+    assert_eq!(data(&plain)["weak_fixes"], data(&strong)["weak_fixes"]);
+}
+
+#[tokio::test]
+async fn unknown_sort_is_rejected() {
+    let (status, _) = post(json!({ "names": ["리자몽"], "sort": "sideways" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
