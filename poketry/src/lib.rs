@@ -7,9 +7,9 @@ pub mod pokemon;
 pub mod types;
 
 pub use analysis::{
-    SlotPick, SlotPlan, Swap, WeakSpotFix, Weakness, defense_multiplier, multiplier_for,
-    recommend_fixes, recommend_slots, recommend_swap, team_score, team_weakness, weak_spot,
-    weakness_of,
+    SlotPick, SlotPlan, Swap, WeakSpotFix, Weakness, defense_multiplier, is_caution, is_danger,
+    multiplier_for, recommend_fixes, recommend_slots, recommend_swap, team_score, team_weakness,
+    weak_spot, weakness_of,
 };
 pub use evolution::{EvolutionNode, chain_of, evolutions};
 pub use fix::{FixMember, FixOption, WeakFix, recommend_weak_fixes};

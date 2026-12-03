@@ -1,10 +1,10 @@
 use poem::http::StatusCode;
-use poem_openapi::{param::Path, payload::Json, ApiResponse as OaiApiResponse, Object, OpenApi};
+use poem_openapi::{param::Path, payload::Json, ApiResponse as OaiApiResponse, Enum, Object, OpenApi};
 use std::cmp::Reverse;
 use poketry::{
     DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
-    find_team_by_ids, find_by_id, learnable, pokedex, recommend_fixes, recommend_slots, recommend_weak_fixes,
-    recommend_swap, recommend_team_moves, team_score, team_weakness, weak_spot,
+    find_team_by_ids, find_by_id, is_caution, is_danger, learnable, pokedex, recommend_fixes,
+    recommend_slots, recommend_weak_fixes, recommend_swap, recommend_team_moves, team_score, team_weakness, weak_spot,
 };
 
 use crate::models::ApiResponse;
@@ -15,6 +15,36 @@ pub struct AnalyzeRequest {
     pub names: Option<Vec<String>>,
     pub ids: Option<Vec<u32>>,
     pub limit: Option<u32>,
+    pub sort: Option<DefenseSort>,
+}
+
+#[derive(Debug, Clone, Copy, Enum)]
+#[oai(rename_all = "snake_case")]
+pub enum DefenseSort {
+    Weak,
+    Strong,
+}
+
+fn sorted_weakness(weakness: &[poketry::Weakness], sort: Option<DefenseSort>) -> Vec<poketry::Weakness> {
+    let mut rows = weakness.to_vec();
+    let covered = |w: &poketry::Weakness| w.resist_count + w.immune_count;
+    match sort {
+        None => {}
+        Some(DefenseSort::Weak) => rows.sort_by_key(|w| {
+            let rank = if is_danger(w) {
+                0
+            } else if is_caution(w) {
+                1
+            } else {
+                2
+            };
+            (rank, Reverse(w.weak_count), covered(w))
+        }),
+        Some(DefenseSort::Strong) => {
+            rows.sort_by_key(|w| (Reverse(covered(w)), w.weak_count, Reverse(w.immune_count)))
+        }
+    }
+    rows
 }
 
 #[derive(Debug, Object)]
@@ -514,7 +544,7 @@ impl PoketryApi {
             Vec::new()
         };
 
-        let weaknesses = weakness_rows(&weakness, &team);
+        let weaknesses = weakness_rows(&sorted_weakness(&weakness, body.sort), &team);
         Ok(Json(ApiResponse {
             status: true,
             data: Some(AnalyzeResponse {
