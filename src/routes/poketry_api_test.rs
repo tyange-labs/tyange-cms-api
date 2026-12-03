@@ -619,3 +619,25 @@ async fn unknown_sort_is_rejected() {
     let (status, _) = post(json!({ "names": ["리자몽"], "sort": "sideways" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn type_offense_lists_effective_and_immune_defenders_per_member_type() {
+    let (status, body) = post(json!({ "names": ["리자몽", "가디안", "루카리오"] })).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = data(&body)["type_offense"].as_array().unwrap().clone();
+    let by = |t: &str| rows.iter().find(|r| r["attack_type"] == t).unwrap_or_else(|| panic!("{t} 없음")).clone();
+    let list = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+    // 팀에 나온 타입만, 중복 없이, 팀 순서대로(리자몽 불꽃·비행 → 가디안 에스퍼·페어리 → 루카리오 격투·강철)
+    let order: Vec<&str> = rows.iter().map(|r| r["attack_type"].as_str().unwrap()).collect();
+    assert_eq!(order, vec!["불꽃", "비행", "에스퍼", "페어리", "격투", "강철"]);
+
+    let mut fire = list(&by("불꽃")["effective"]);
+    fire.sort();
+    assert_eq!(fire, vec!["강철", "벌레", "얼음", "풀"]);
+    assert!(list(&by("불꽃")["immune"]).is_empty());
+    assert_eq!(list(&by("격투")["immune"]), vec!["고스트"]);
+    assert_eq!(list(&by("에스퍼")["immune"]), vec!["악"]);
+    assert!(list(&by("강철")["effective"]).contains(&"페어리".to_string()));
+    assert_eq!(by("에스퍼")["member_ids"].as_array().unwrap().len(), 1);
+}

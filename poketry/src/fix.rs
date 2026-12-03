@@ -226,10 +226,14 @@ mod tests {
         let fixes = recommend_weak_fixes(&team, pokedex());
         let table = team_weakness(&team);
         let spots = weak_spot(&table);
-        assert_eq!(fixes.len(), spots.len());
+        // 위험 타입이 먼저 나오고(최대 MAX_TARGETS개), 모자라면 주의 타입이 이어진다
+        assert!(fixes.len() <= MAX_TARGETS);
+        let danger = fixes.iter().take_while(|f| f.danger).count();
+        assert_eq!(danger, spots.len().min(MAX_TARGETS));
         // 위험 타입은 점수가 낮은 순
         let points: Vec<i32> = fixes
             .iter()
+            .take(danger)
             .map(|f| {
                 table
                     .iter()
@@ -288,12 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn 위험_타입이_없으면_비어_있다() {
-        // 약점이 겹치지 않는 팀(차오꿀 구성)은 위험 타입이 적거나 없을 수 있다. 비어 있으면 빈 목록이다.
+    fn 위험_타입_보완이_위험_타입_수만큼_먼저_나온다() {
+        // 위험 타입이 적거나 없어도 주의 타입 보완이 이어질 수 있다. 위험 타입마다 보완이 하나씩 먼저 나온다.
         let team = find_team(&["리자몽"]).unwrap();
         let fixes = recommend_weak_fixes(&team, pokedex());
         let spots = weak_spot(&team_weakness(&team));
-        assert_eq!(fixes.len(), spots.len());
+        // 위험 타입 보완이 먼저 나오고, 위험이 없어도 주의 타입 보완이 이어질 수 있다
+        assert_eq!(fixes.iter().filter(|f| f.danger).count(), spots.len());
     }
 
     #[test]
