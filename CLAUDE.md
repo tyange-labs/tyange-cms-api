@@ -129,6 +129,7 @@ LLM은 이 계산 위에서 역할·후보 판단에만 쓸 계획이라, 먼저
   - `limit`은 빈자리마다 `picks`, 약점마다 `swaps` 개수. 자르는 건 핸들러(`truncate`), DTO `From`은 자르지 않는다.
   - **타입별 방어 줄 정렬**(2026-12-03, 사용자 요청 — 정렬은 서버에): 요청에 `sort?: "weak" | "strong"`을 더했다(그 밖의 값은 400, 없으면 예전처럼 타입 순서). 순서가 바뀌는 건 `weaknesses` 배열뿐이다.
     `weak` = 위험 → 주의 → 안정(`is_danger`·`is_caution`), 약점 팀원 많은 순, 받아 줄 팀원 적은 순. `strong` = 반감·무효로 받는 팀원 많은 순, 약점 적은 순, 무효 많은 순. 같으면 타입 순서를 지킨다(`sorted_weakness`).
+  - **엔트리 타입별 공격 상성 `type_offense`**(2026-12-03, 사용자 요청): 팀원이 가진 타입(자속)마다 `{attack_type, member_ids, effective, immune}` — 효과가 굉장한(×2)·효과 없는(×0) 방어 타입(`type_offense_of`, `poketry::effectiveness`). 팀에 나온 순서, 중복 없음. 기술 기반 `offense`와 별개다.
 - 도감 `poketry/pokemon.json`은 `include_str!`로 내장, `OnceLock`으로 한 번만 파싱.
 - **이름이 아니라 id로 잇는다**(2026-11, 사용자 결정). 이름은 바뀔 수 있어서다 — 메가 42개는 PokeAPI에 한국어 이름이 없어
   `메가메가니움` 같은 대체 이름이고, 공식 이름이 생기면 다음 수집 때 바뀐다. `Pokemon.id`=PokeAPI pokemon id(폼 단위,

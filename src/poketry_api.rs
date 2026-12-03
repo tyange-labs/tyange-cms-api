@@ -2,7 +2,7 @@ use poem::http::StatusCode;
 use poem_openapi::{param::Path, payload::Json, ApiResponse as OaiApiResponse, Enum, Object, OpenApi};
 use std::cmp::Reverse;
 use poketry::{
-    DamageClass, Move, Pokemon, Type, coverage_of, defenders, evolutions, find_team,
+    DamageClass, Move, Pokemon, Type, coverage_of, effectiveness, defenders, evolutions, find_team,
     find_team_by_ids, find_by_id, is_caution, is_danger, learnable, pokedex, recommend_fixes,
     recommend_slots, recommend_weak_fixes, recommend_swap, recommend_team_moves, team_score, team_weakness, weak_spot,
 };
@@ -129,6 +129,21 @@ pub struct AnalyzeResponse {
     pub member_swaps: Vec<MemberSwapsItem>,
     pub offense: OffenseItem,
     pub weak_fixes: Vec<WeakFixItem>,
+    /// 엔트리 포켓몬들의 타입(자속)별 공격 상성. 팀에 나온 순서대로.
+    pub type_offense: Vec<TypeOffenseItem>,
+}
+
+/// 한 공격 타입이 어떤 타입에 효과가 굉장하고(×2) 어떤 타입에 통하지 않는지(×0).
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct TypeOffenseItem {
+    pub attack_type: String,
+    /// 그 타입을 가진 팀원의 pokemon id(팀 순서).
+    pub member_ids: Vec<u32>,
+    /// 효과가 굉장한(×2) 방어 타입.
+    pub effective: Vec<String>,
+    /// 효과가 없는(×0) 방어 타입.
+    pub immune: Vec<String>,
 }
 
 #[derive(Debug, Object)]
@@ -544,6 +559,7 @@ impl PoketryApi {
             Vec::new()
         };
 
+        let type_offense = type_offense_of(&team);
         let weaknesses = weakness_rows(&sorted_weakness(&weakness, body.sort), &team);
         Ok(Json(ApiResponse {
             status: true,
@@ -557,10 +573,40 @@ impl PoketryApi {
                 member_swaps,
                 offense,
                 weak_fixes,
+                type_offense,
             }),
             message: None,
         }))
     }
+}
+
+/// 팀원이 가진 타입(자속)마다, 그 타입 공격이 굉장한(×2)·효과 없는(×0) 방어 타입을 정리한다.
+fn type_offense_of(team: &[&Pokemon]) -> Vec<TypeOffenseItem> {
+    let mut order: Vec<Type> = Vec::new();
+    for p in team {
+        for t in p.types() {
+            if !order.contains(&t) {
+                order.push(t);
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|attack| TypeOffenseItem {
+            attack_type: attack.name().to_string(),
+            member_ids: team.iter().filter(|p| p.types().contains(&attack)).map(|p| p.id).collect(),
+            effective: Type::ALL
+                .iter()
+                .filter(|&&d| effectiveness(attack, d) == 2.0)
+                .map(|d| d.name().to_string())
+                .collect(),
+            immune: Type::ALL
+                .iter()
+                .filter(|&&d| effectiveness(attack, d) == 0.0)
+                .map(|d| d.name().to_string())
+                .collect(),
+        })
+        .collect()
 }
 
 fn bad_request(message: impl Into<String>) -> poem::Error {
