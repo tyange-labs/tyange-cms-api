@@ -511,3 +511,27 @@ async fn weak_fix_options_say_which_type_resists_and_what_new_weakness_comes() {
     let pos = |types: Value| options.iter().position(|o| o["types"] == types).unwrap();
     assert!(pos(json!(["벌레", "강철"])) > pos(json!(["강철"])));
 }
+
+#[tokio::test]
+async fn weakness_rows_name_which_members_are_weak_resist_or_immune() {
+    let team = json!(["메가니움", "리자몽", "리오르", "악비르", "아쿠스타", "전룡"]);
+    let (status, body) = post(json!({ "names": team })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = data(&body);
+    let team_ids: Vec<u64> = data["team"].as_array().unwrap().iter().map(|p| p["id"].as_u64().unwrap()).collect();
+    let rows = data["weaknesses"].as_array().unwrap();
+    for r in rows {
+        let ids = |k: &str| r[k].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(ids("weak_ids").len() as u64, r["weak_count"].as_u64().unwrap());
+        assert_eq!(ids("resist_ids").len() as u64, r["resist_count"].as_u64().unwrap());
+        assert_eq!(ids("immune_ids").len() as u64, r["immune_count"].as_u64().unwrap());
+        for id in ids("weak_ids").into_iter().chain(ids("resist_ids")).chain(ids("immune_ids")) {
+            assert!(team_ids.contains(&id));
+        }
+    }
+    // 리자몽(불꽃/비행)은 바위에 4배로 맞아서, 바위 줄의 약점 목록 맨 앞이다.
+    let rock = rows.iter().find(|r| r["attack_type"] == json!("바위")).unwrap();
+    let charizard = data["team"].as_array().unwrap().iter().find(|p| p["name"] == json!("리자몽")).unwrap()["id"].clone();
+    assert_eq!(rock["weak_ids"][0], charizard);
+    assert_eq!(rock["weak4_count"], json!(1));
+}
