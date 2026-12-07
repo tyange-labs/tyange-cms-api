@@ -116,6 +116,9 @@ pub struct PlanItem {
     pub amount: i64,
     /// `expense` | `income` | `info`
     pub kind: String,
+    /// 반복: 없으면 한 번만, `monthly`면 `date`의 일(日)에 매달(짧은 달은 말일). `date`부터 시작한다.
+    #[serde(default)]
+    pub repeat: Option<String>,
 }
 
 /// 사용자가 정한 돈 계획. 금액은 코드·저장소가 아니라 DB에만 둔다.
@@ -187,6 +190,9 @@ fn validate_plan(plan: &Plan) -> Result<(), String> {
         }
         if item.amount.abs() > MAX_MONEY {
             return Err(format!("items[{i}].amount 가 너무 큽니다."));
+        }
+        if item.repeat.as_deref().is_some_and(|r| r != "monthly") {
+            return Err(format!("items[{i}].repeat 는 비우거나 monthly 여야 합니다."));
         }
         if !matches!(item.kind.as_str(), "expense" | "income" | "info") {
             return Err(format!("items[{i}].kind 는 expense, income, info 중 하나여야 합니다."));
