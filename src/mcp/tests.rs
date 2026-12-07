@@ -1023,3 +1023,93 @@ async fn portfolio_update_needs_the_current_updated_at_and_a_valid_shape() {
         .await;
     assert!(is_error);
 }
+
+#[tokio::test]
+async fn spend_tools_record_dedupe_backdate_list_summary_and_delete() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+
+    // 지금 시각으로 기록: 분류·누적·문구.
+    let (is_error, text) = h
+        .call(&access, "record_spend", json!({ "merchant": "GS25 강남점", "amount": 5000, "card": "현금" }))
+        .await;
+    assert!(!is_error, "{text}");
+    let first: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(first["recorded"], true);
+    assert_eq!(first["category"], "편의점");
+    assert_eq!(first["month_total"], 5000);
+    assert_eq!(first["telegram_sent"], false);
+    let first_id = first["spend_id"].as_i64().unwrap();
+
+    // 같은 가맹점·금액 바로 또 → 저장하지 않고 알린다. force 면 저장.
+    let (is_error, text) = h
+        .call(&access, "record_spend", json!({ "merchant": "gs25 강남점", "amount": 5000 }))
+        .await;
+    assert!(!is_error, "{text}");
+    let dup: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(dup["recorded"], false);
+    assert_eq!(dup["existing"]["spend_id"], first_id);
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(count, 1);
+    let (_, text) = h
+        .call(&access, "record_spend", json!({ "merchant": "GS25 강남점", "amount": 5000, "force": true }))
+        .await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["month_total"], 10_000);
+
+    // 지난 결제: 그 시각이 속한 달에 쌓이고 이번 달 누적을 건드리지 않는다.
+    let (is_error, text) = h
+        .call(&access, "record_spend", json!({ "merchant": "스타벅스", "amount": 6500, "spent_at": "2020-03-05 08:30" }))
+        .await;
+    assert!(!is_error, "{text}");
+    let old: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(old["category"], "커피");
+    assert_eq!(old["month_total"], 6500);
+    let stored: String = query_scalar("SELECT spent_at FROM spend_log WHERE merchant = '스타벅스'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "2020-03-04 23:30:00", "한국 시간 08:30 = UTC 전날 23:30");
+
+    // 이번 달 요약에는 지난 결제가 없다.
+    let (_, text) = h.call(&access, "get_spend_summary", json!({})).await;
+    let summary: Value = serde_json::from_str(&text).unwrap();
+    let cats = summary["categories"].as_array().unwrap();
+    assert_eq!(cats.iter().find(|c| c["category"] == "편의점").unwrap()["month_total"], 10_000);
+    assert_eq!(cats.iter().find(|c| c["category"] == "커피").unwrap()["month_total"], 0);
+
+    // 조회: 최신순, 한국 시간.
+    let (_, text) = h.call(&access, "list_spend", json!({ "query": "스타" })).await;
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed["spends"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["spends"][0]["spent_at"], "2020-03-05 08:30");
+
+    // 삭제: 확인 문구가 틀리면 안 지운다.
+    let id = listed["spends"][0]["spend_id"].as_i64().unwrap();
+    let (is_error, text) = h
+        .call(&access, "delete_spend", json!({ "spend_id": id, "confirm_merchant": "다른 곳" }))
+        .await;
+    assert!(is_error && text.contains("스타벅스"), "{text}");
+    let (is_error, text) = h
+        .call(&access, "delete_spend", json!({ "spend_id": id, "confirm_merchant": "스타벅스" }))
+        .await;
+    assert!(!is_error, "{text}");
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(count, 2);
+}
+
+#[tokio::test]
+async fn bad_spend_input_comes_back_as_a_tool_error() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    for args in [
+        json!({ "merchant": "GS25", "amount": 0 }),
+        json!({ "merchant": "  ", "amount": 1000 }),
+        json!({ "merchant": "GS25", "amount": 1000, "spent_at": "어제" }),
+        json!({ "merchant": "GS25", "amount": 1000, "spent_at": "2099-01-01 10:00" }),
+    ] {
+        let (is_error, text) = h.call(&access, "record_spend", args.clone()).await;
+        assert!(is_error, "{args}: {text}");
+    }
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(count, 0);
+}

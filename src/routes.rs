@@ -51,3 +51,5 @@ mod account_test;
 mod upload_image_test;
 #[cfg(test)]
 mod wedding_guest_test;
+#[cfg(test)]
+mod spend_api_test;

@@ -1,0 +1,751 @@
+//! 소비 한도 알림. 애플페이 결제(iPhone 단축어 → `POST /spend`)를 기록하고 카테고리별 월 누적을
+//! 한도와 비교해 텔레그램으로 알린다. HTTP 라우트는 `src/spend_api.rs`.
+//!
+//! - 표: `spend_log`(결제) · `spend_limit`(카테고리별 월 한도) · `spend_rule`(가맹점 키워드 → 카테고리).
+//!   한도·규칙 시드는 **표가 비어 있을 때만** 넣는다(사용자가 지운 행이 재시작마다 되살아나지 않게).
+//! - 시각은 UTC `YYYY-MM-DD HH:MM:SS`로 저장하고, 월·주 경계만 Asia/Seoul(+09:00)로 계산한다. 주는 월요일에 시작.
+//! - 순수 로직(금액 파싱·분류·임계 판정·문구·기간 경계)은 DB·네트워크 없이 단위 테스트한다.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
+use poem::Result;
+use sqlx::{query, query_as, query_scalar, SqlitePool};
+
+pub const DEFAULT_CATEGORY: &str = "기타";
+/// 한도의 이 비율(%) 이상이면 "임박".
+pub const WARN_PERCENT: i64 = 80;
+const MERCHANT_MAX_CHARS: usize = 20;
+
+/// 임시 월 한도(원). 사용자가 조정한다.
+const SEED_LIMITS: [(&str, i64); 6] = [
+    ("편의점", 100_000),
+    ("커피", 60_000),
+    ("배달", 80_000),
+    ("택시", 30_000),
+    ("쇼핑", 100_000),
+    (DEFAULT_CATEGORY, 100_000),
+];
+
+/// 초기 분류 규칙(`spending_alert.gs`에서 가져옴). 여러 키워드가 맞으면 가장 긴 키워드가 이긴다.
+const SEED_RULES: [(&str, &str); 28] = [
+    ("GS25", "편의점"),
+    ("지에스", "편의점"),
+    ("CU", "편의점"),
+    ("세븐일레븐", "편의점"),
+    ("이마트24", "편의점"),
+    ("미니스톱", "편의점"),
+    ("다이소", "편의점"),
+    ("커피", "커피"),
+    ("카페", "커피"),
+    ("스타벅스", "커피"),
+    ("매머드", "커피"),
+    ("메가", "커피"),
+    ("컴포즈", "커피"),
+    ("투썸", "커피"),
+    ("우아한", "배달"),
+    ("배달", "배달"),
+    ("쿠팡이츠", "배달"),
+    ("요기요", "배달"),
+    ("택시", "택시"),
+    ("카카오T", "택시"),
+    ("쿠팡", "쇼핑"),
+    ("무신사", "쇼핑"),
+    ("이랜드", "쇼핑"),
+    ("올리브영", "쇼핑"),
+    // 단축어가 가맹점명을 영문으로 주는 경우의 보강.
+    ("STARBUCKS", "커피"),
+    ("BAEMIN", "배달"),
+    ("COUPANG", "쇼핑"),
+    ("KAKAO T", "택시"),
+];
+
+pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
+    use poem::error::InternalServerError;
+    for ddl in [
+        r#"CREATE TABLE IF NOT EXISTS spend_log (
+            spend_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            spent_at TEXT NOT NULL,
+            merchant TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            card TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL
+        )"#,
+        "CREATE INDEX IF NOT EXISTS idx_spend_log_spent_at ON spend_log (spent_at)",
+        r#"CREATE TABLE IF NOT EXISTS spend_limit (
+            category TEXT PRIMARY KEY,
+            monthly_limit INTEGER NOT NULL
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_rule (
+            rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            keyword TEXT NOT NULL UNIQUE,
+            category TEXT NOT NULL
+        )"#,
+    ] {
+        query(ddl).execute(pool).await.map_err(InternalServerError)?;
+    }
+
+    let limits: i64 = query_scalar("SELECT COUNT(*) FROM spend_limit")
+        .fetch_one(pool)
+        .await
+        .map_err(InternalServerError)?;
+    if limits == 0 {
+        for (category, limit) in SEED_LIMITS {
+            query("INSERT OR IGNORE INTO spend_limit (category, monthly_limit) VALUES (?, ?)")
+                .bind(category)
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(InternalServerError)?;
+        }
+    }
+    let rules: i64 = query_scalar("SELECT COUNT(*) FROM spend_rule")
+        .fetch_one(pool)
+        .await
+        .map_err(InternalServerError)?;
+    if rules == 0 {
+        for (keyword, category) in SEED_RULES {
+            query("INSERT OR IGNORE INTO spend_rule (keyword, category) VALUES (?, ?)")
+                .bind(keyword)
+                .bind(category)
+                .execute(pool)
+                .await
+                .map_err(InternalServerError)?;
+        }
+    }
+    Ok(())
+}
+
+// ───────────────────────── 순수 로직 ─────────────────────────
+
+/// 단축어가 보내는 금액 문자열("5,000원", "₩5000", "5,000.00")에서 원 단위 정수를 꺼낸다.
+/// 소수점 이하는 버리고, 숫자가 없거나 0이면 `None`.
+pub fn parse_amount(raw: &str) -> Option<i64> {
+    let int_part = raw.split('.').next().unwrap_or("");
+    let digits: String = int_part.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() || digits.len() > 12 {
+        return None;
+    }
+    digits.parse::<i64>().ok().filter(|n| *n > 0)
+}
+
+/// 가맹점명에 키워드가 포함(대소문자 무시)되는 규칙 중 **가장 긴 키워드**의 카테고리. 없으면 `기타`.
+/// 길이가 같으면 먼저 등록된(앞선) 규칙.
+pub fn classify(merchant: &str, rules: &[(String, String)]) -> String {
+    let haystack = merchant.to_lowercase();
+    let mut best: Option<(&str, usize)> = None;
+    for (keyword, category) in rules {
+        let needle = keyword.trim().to_lowercase();
+        if needle.is_empty() || !haystack.contains(&needle) {
+            continue;
+        }
+        let len = needle.chars().count();
+        if best.map_or(true, |(_, best_len)| len > best_len) {
+            best = Some((category.as_str(), len));
+        }
+    }
+    best.map_or_else(|| DEFAULT_CATEGORY.to_string(), |(c, _)| c.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Normal,
+    /// 한도의 80% 이상.
+    Warn,
+    /// 한도 이상.
+    Over,
+}
+
+/// 누적이 한도의 몇 %인지에 따른 단계. 정수로만 비교한다(부동소수 오차 없음).
+pub fn level(total: i64, limit: i64) -> Level {
+    if limit <= 0 {
+        Level::Normal
+    } else if total >= limit {
+        Level::Over
+    } else if total.saturating_mul(100) >= limit.saturating_mul(WARN_PERCENT) {
+        Level::Warn
+    } else {
+        Level::Normal
+    }
+}
+
+/// 정수 퍼센트(내림). 한도가 없으면 0.
+pub fn percent(total: i64, limit: i64) -> i64 {
+    if limit <= 0 {
+        0
+    } else {
+        total.saturating_mul(100) / limit
+    }
+}
+
+/// 12345 → "12,345".
+pub fn format_won(n: i64) -> String {
+    let digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
+
+fn short_merchant(merchant: &str) -> String {
+    let merchant = merchant.trim();
+    if merchant.chars().count() > MERCHANT_MAX_CHARS {
+        let cut: String = merchant.chars().take(MERCHANT_MAX_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        merchant.to_string()
+    }
+}
+
+pub struct AlertInput<'a> {
+    pub category: &'a str,
+    pub amount: i64,
+    pub merchant: &'a str,
+    pub month_total: i64,
+    /// 이 카테고리의 월 한도. 정해 두지 않았으면 `None`.
+    pub month_limit: Option<i64>,
+    pub week_total: i64,
+}
+
+/// 알림 문구. 한도 80% 이상이면 `⚠️ 한도 임박`, 한도 이상이면 `🚨 한도 초과!`를 붙인다.
+pub fn build_message(input: &AlertInput) -> String {
+    let lvl = input.month_limit.map_or(Level::Normal, |l| level(input.month_total, l));
+    let prefix = match lvl {
+        Level::Over => "🚨 한도 초과! ",
+        Level::Warn => "⚠️ 한도 임박 ",
+        Level::Normal => "",
+    };
+    let month_line = match input.month_limit {
+        Some(limit) => format!(
+            "이번 달 {}원 / {}원 ({}%)",
+            format_won(input.month_total),
+            format_won(limit),
+            percent(input.month_total, limit)
+        ),
+        None => format!("이번 달 {}원 (한도 없음)", format_won(input.month_total)),
+    };
+    format!(
+        "{prefix}{} {}원 ({})\n{month_line}\n이번 주 전체 {}원",
+        input.category,
+        format_won(input.amount),
+        short_merchant(input.merchant),
+        format_won(input.week_total),
+    )
+}
+
+fn kst() -> FixedOffset {
+    FixedOffset::east_opt(9 * 3600).expect("valid offset")
+}
+
+fn utc_text(dt: DateTime<Utc>) -> String {
+    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn kst_midnight_utc(date: NaiveDate) -> DateTime<Utc> {
+    kst()
+        .from_local_datetime(&date.and_hms_opt(0, 0, 0).expect("midnight"))
+        .single()
+        .expect("fixed offset has no gaps")
+        .with_timezone(&Utc)
+}
+
+/// `now`가 속한 KST 월의 `[시작, 다음 달 시작)`을 저장 형식(UTC 문자열)으로.
+pub fn month_bounds(now: DateTime<Utc>) -> (String, String) {
+    let local = now.with_timezone(&kst()).date_naive();
+    let start = NaiveDate::from_ymd_opt(local.year(), local.month(), 1).expect("first of month");
+    let next = if local.month() == 12 {
+        NaiveDate::from_ymd_opt(local.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(local.year(), local.month() + 1, 1)
+    }
+    .expect("first of next month");
+    (utc_text(kst_midnight_utc(start)), utc_text(kst_midnight_utc(next)))
+}
+
+/// `now`가 속한 KST 주(월요일 시작)의 `[시작, 다음 주 시작)`.
+pub fn week_bounds(now: DateTime<Utc>) -> (String, String) {
+    let local = now.with_timezone(&kst()).date_naive();
+    let start = local - chrono::Days::new(local.weekday().num_days_from_monday() as u64);
+    let next = start + chrono::Days::new(7);
+    (utc_text(kst_midnight_utc(start)), utc_text(kst_midnight_utc(next)))
+}
+
+// ───────────────────────── DB ─────────────────────────
+
+pub async fn load_rules(pool: &SqlitePool) -> sqlx::Result<Vec<(String, String)>> {
+    query_as("SELECT keyword, category FROM spend_rule ORDER BY rule_id")
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn insert_spend(
+    pool: &SqlitePool,
+    at: DateTime<Utc>,
+    merchant: &str,
+    amount: i64,
+    card: &str,
+    category: &str,
+) -> sqlx::Result<i64> {
+    let result = query(
+        "INSERT INTO spend_log (spent_at, merchant, amount, card, category) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(utc_text(at))
+    .bind(merchant)
+    .bind(amount)
+    .bind(card)
+    .bind(category)
+    .execute(pool)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub async fn month_total(pool: &SqlitePool, now: DateTime<Utc>, category: &str) -> sqlx::Result<i64> {
+    let (from, to) = month_bounds(now);
+    query_scalar(
+        "SELECT COALESCE(SUM(amount), 0) FROM spend_log WHERE category = ? AND spent_at >= ? AND spent_at < ?",
+    )
+    .bind(category)
+    .bind(from)
+    .bind(to)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn week_total(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<i64> {
+    let (from, to) = week_bounds(now);
+    query_scalar("SELECT COALESCE(SUM(amount), 0) FROM spend_log WHERE spent_at >= ? AND spent_at < ?")
+        .bind(from)
+        .bind(to)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn month_limit(pool: &SqlitePool, category: &str) -> sqlx::Result<Option<i64>> {
+    query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = ?")
+        .bind(category)
+        .fetch_optional(pool)
+        .await
+}
+
+// ───────────────────────── 기록(HTTP·MCP 공용) ─────────────────────────
+
+/// 같은 가맹점·금액이 이 시간(분) 안에 이미 있으면 중복 후보로 본다.
+pub const DUPLICATE_WINDOW_MINUTES: i64 = 10;
+/// 지금보다 이만큼(분) 넘게 미래인 결제 시각은 받지 않는다(시계 오차 여유).
+const FUTURE_TOLERANCE_MINUTES: i64 = 5;
+
+/// 사람이 입력한 결제 시각을 읽는다. RFC3339(오프셋 포함)이거나, 오프셋이 없으면 한국 시간으로 본다:
+/// `YYYY-MM-DD HH:MM[:SS]`, `YYYY-MM-DDTHH:MM[:SS]`, `YYYY-MM-DD`(그날 12:00).
+pub fn parse_spent_at(raw: &str) -> Option<DateTime<Utc>> {
+    let raw = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    let naive = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|f| chrono::NaiveDateTime::parse_from_str(raw, f).ok())
+        .or_else(|| {
+            NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                .ok()
+                .and_then(|d| d.and_hms_opt(12, 0, 0))
+        })?;
+    kst().from_local_datetime(&naive).single().map(|dt| dt.with_timezone(&Utc))
+}
+
+/// 저장 형식(UTC)의 시각 문자열을 한국 시간 `YYYY-MM-DD HH:MM`으로.
+pub fn kst_text(stored: &str) -> String {
+    chrono::NaiveDateTime::parse_from_str(stored, "%Y-%m-%d %H:%M:%S")
+        .map(|n| {
+            Utc.from_utc_datetime(&n)
+                .with_timezone(&kst())
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| stored.to_string())
+}
+
+pub struct NewSpend<'a> {
+    pub merchant: &'a str,
+    pub amount: i64,
+    pub card: &'a str,
+    pub spent_at: DateTime<Utc>,
+    /// 텔레그램으로 알릴지.
+    pub notify: bool,
+    /// true면 같은 가맹점·금액의 최근 기록이 있을 때 저장하지 않고 `Outcome::Duplicate`를 돌려준다.
+    pub check_duplicate: bool,
+}
+
+pub struct Recorded {
+    pub spend_id: i64,
+    pub category: String,
+    pub amount: i64,
+    pub month_total: i64,
+    pub month_limit: Option<i64>,
+    pub week_total: i64,
+    pub level: Level,
+    pub message: String,
+    pub notified: bool,
+}
+
+pub struct Duplicate {
+    pub spend_id: i64,
+    pub spent_at: String,
+    pub merchant: String,
+    pub amount: i64,
+}
+
+pub enum Outcome {
+    Recorded(Recorded),
+    Duplicate(Duplicate),
+}
+
+/// 결제 1건을 분류·저장하고, 그 결제 시각이 속한 달·주의 누적을 한도와 비교한 알림 문구를 만든다.
+/// 텔레그램 전송 실패는 오류가 아니라 `notified: false`다(이미 저장됐다).
+pub async fn record(
+    pool: &SqlitePool,
+    telegram: Option<&Telegram>,
+    new: NewSpend<'_>,
+) -> sqlx::Result<Outcome> {
+    if new.check_duplicate {
+        let from = utc_text(new.spent_at - chrono::Duration::minutes(DUPLICATE_WINDOW_MINUTES));
+        let to = utc_text(new.spent_at + chrono::Duration::minutes(DUPLICATE_WINDOW_MINUTES));
+        let found: Option<(i64, String, String, i64)> = query_as(
+            "SELECT spend_id, spent_at, merchant, amount FROM spend_log
+             WHERE amount = ? AND lower(merchant) = lower(?) AND spent_at >= ? AND spent_at <= ?
+             ORDER BY spend_id DESC LIMIT 1",
+        )
+        .bind(new.amount)
+        .bind(new.merchant)
+        .bind(from)
+        .bind(to)
+        .fetch_optional(pool)
+        .await?;
+        if let Some((spend_id, spent_at, merchant, amount)) = found {
+            return Ok(Outcome::Duplicate(Duplicate {
+                spend_id,
+                spent_at: kst_text(&spent_at),
+                merchant,
+                amount,
+            }));
+        }
+    }
+
+    let rules = load_rules(pool).await?;
+    let category = classify(new.merchant, &rules);
+    let spend_id =
+        insert_spend(pool, new.spent_at, new.merchant, new.amount, new.card, &category).await?;
+
+    let month_total = month_total(pool, new.spent_at, &category).await?;
+    let week_total = week_total(pool, new.spent_at).await?;
+    let month_limit = month_limit(pool, &category).await?;
+    let message = build_message(&AlertInput {
+        category: &category,
+        amount: new.amount,
+        merchant: new.merchant,
+        month_total,
+        month_limit,
+        week_total,
+    });
+    let level = month_limit.map_or(Level::Normal, |l| level(month_total, l));
+
+    let notified = match (telegram, new.notify) {
+        (Some(telegram), true) => match telegram.send(&message).await {
+            Ok(()) => true,
+            Err(reason) => {
+                eprintln!("[spend] 텔레그램 전송 실패: {reason}");
+                false
+            }
+        },
+        _ => false,
+    };
+    Ok(Outcome::Recorded(Recorded {
+        spend_id,
+        category,
+        amount: new.amount,
+        month_total,
+        month_limit,
+        week_total,
+        level,
+        message,
+        notified,
+    }))
+}
+
+/// 결제 시각이 지금보다 한참 미래인지.
+pub fn is_in_future(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    at > now + chrono::Duration::minutes(FUTURE_TOLERANCE_MINUTES)
+}
+
+#[derive(Debug, sqlx::FromRow)]
+pub struct SpendRow {
+    pub spend_id: i64,
+    pub spent_at: String,
+    pub merchant: String,
+    pub amount: i64,
+    pub card: String,
+    pub category: String,
+}
+
+/// 최근 결제(최신순). `query`가 있으면 가맹점명에 그 글자가 든 것만.
+pub async fn recent(pool: &SqlitePool, limit: i64, query_text: Option<&str>) -> sqlx::Result<Vec<SpendRow>> {
+    let like = format!("%{}%", query_text.unwrap_or("").replace('%', "\\%").replace('_', "\\_"));
+    sqlx::query_as(
+        "SELECT spend_id, spent_at, merchant, amount, card, category FROM spend_log
+         WHERE merchant LIKE ? ESCAPE '\\' ORDER BY spent_at DESC, spend_id DESC LIMIT ?",
+    )
+    .bind(like)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find(pool: &SqlitePool, spend_id: i64) -> sqlx::Result<Option<SpendRow>> {
+    sqlx::query_as(
+        "SELECT spend_id, spent_at, merchant, amount, card, category FROM spend_log WHERE spend_id = ?",
+    )
+    .bind(spend_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn delete(pool: &SqlitePool, spend_id: i64) -> sqlx::Result<bool> {
+    let result = query("DELETE FROM spend_log WHERE spend_id = ?")
+        .bind(spend_id)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+pub struct CategoryRow {
+    pub category: String,
+    pub month_total: i64,
+    pub month_limit: Option<i64>,
+    pub percent: Option<i64>,
+    pub level: Level,
+}
+
+/// `now`가 속한 달의 카테고리별 누적(한도 있는 카테고리 먼저, 한도 없이 쓴 카테고리는 뒤에)과 이번 주 합계.
+pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec<CategoryRow>, i64)> {
+    let (from, to) = month_bounds(now);
+    let limits: Vec<(String, i64)> =
+        query_as("SELECT category, monthly_limit FROM spend_limit ORDER BY rowid")
+            .fetch_all(pool)
+            .await?;
+    let totals: Vec<(String, i64)> = query_as(
+        "SELECT category, SUM(amount) FROM spend_log WHERE spent_at >= ? AND spent_at < ? GROUP BY category",
+    )
+    .bind(from)
+    .bind(to)
+    .fetch_all(pool)
+    .await?;
+    let total_of = |category: &str| totals.iter().find(|(c, _)| c == category).map_or(0, |(_, t)| *t);
+
+    let mut rows: Vec<CategoryRow> = limits
+        .iter()
+        .map(|(category, limit)| {
+            let total = total_of(category);
+            CategoryRow {
+                category: category.clone(),
+                month_total: total,
+                month_limit: Some(*limit),
+                percent: Some(percent(total, *limit)),
+                level: level(total, *limit),
+            }
+        })
+        .collect();
+    for (category, total) in &totals {
+        if !limits.iter().any(|(c, _)| c == category) {
+            rows.push(CategoryRow {
+                category: category.clone(),
+                month_total: *total,
+                month_limit: None,
+                percent: None,
+                level: Level::Normal,
+            });
+        }
+    }
+    Ok((rows, week_total(pool, now).await?))
+}
+
+// ───────────────────────── 텔레그램 ─────────────────────────
+
+/// 텔레그램 봇 설정. 토큰은 환경변수에서만 읽고 로그·응답에 싣지 않는다.
+#[derive(Clone)]
+pub struct Telegram {
+    token: String,
+    chat_id: String,
+    api_base: String,
+    client: reqwest::Client,
+}
+
+impl Telegram {
+    /// `TELEGRAM_BOT_TOKEN`과 `TELEGRAM_CHAT_ID`가 둘 다 있을 때만 켠다.
+    pub fn from_env() -> Option<Self> {
+        let token = std::env::var("TELEGRAM_BOT_TOKEN").ok().filter(|v| !v.trim().is_empty())?;
+        let chat_id = std::env::var("TELEGRAM_CHAT_ID").ok().filter(|v| !v.trim().is_empty())?;
+        Some(Self::new(token, chat_id, "https://api.telegram.org".to_string()))
+    }
+
+    pub fn new(token: String, chat_id: String, api_base: String) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("reqwest client");
+        Self { token, chat_id, api_base, client }
+    }
+
+    /// 메시지를 보낸다. 실패 사유에 토큰(URL에 들어 있다)이 새지 않도록 상태 코드만 돌려준다.
+    pub async fn send(&self, text: &str) -> Result<(), String> {
+        let url = format!("{}/bot{}/sendMessage", self.api_base.trim_end_matches('/'), self.token);
+        let response = self
+            .client
+            .post(url)
+            .json(&serde_json::json!({ "chat_id": self.chat_id, "text": text }))
+            .send()
+            .await
+            .map_err(|e| if e.is_timeout() { "시간 초과".to_string() } else { "연결 실패".to_string() })?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("텔레그램 응답 {}", response.status().as_u16()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules() -> Vec<(String, String)> {
+        SEED_RULES.iter().map(|(k, c)| (k.to_string(), c.to_string())).collect()
+    }
+
+    #[test]
+    fn parses_amounts_from_shortcut_text() {
+        assert_eq!(parse_amount("5,000원"), Some(5000));
+        assert_eq!(parse_amount("₩12,345"), Some(12345));
+        assert_eq!(parse_amount("5000"), Some(5000));
+        assert_eq!(parse_amount("5,000.00"), Some(5000));
+        assert_eq!(parse_amount("0"), None);
+        assert_eq!(parse_amount(""), None);
+        assert_eq!(parse_amount("무료"), None);
+        assert_eq!(parse_amount("99999999999999999999"), None);
+    }
+
+    #[test]
+    fn classifies_case_insensitively_and_falls_back() {
+        let r = rules();
+        assert_eq!(classify("gs25 강남점", &r), "편의점");
+        assert_eq!(classify("스타벅스 역삼", &r), "커피");
+        assert_eq!(classify("카카오T 일반택시", &r), "택시");
+        assert_eq!(classify("동네 식당", &r), DEFAULT_CATEGORY);
+    }
+
+    #[test]
+    fn longest_keyword_wins_over_order() {
+        let r = rules();
+        // "쿠팡이츠"(배달)가 "쿠팡"(쇼핑)보다 길다.
+        assert_eq!(classify("쿠팡이츠 주문", &r), "배달");
+        assert_eq!(classify("쿠팡 로켓배송", &r), "쇼핑");
+        // 등록 순서를 뒤집어도 같다.
+        let mut reversed = r.clone();
+        reversed.reverse();
+        assert_eq!(classify("쿠팡이츠 주문", &reversed), "배달");
+    }
+
+    #[test]
+    fn thresholds_are_80_and_100_percent_inclusive() {
+        assert_eq!(level(79_999, 100_000), Level::Normal);
+        assert_eq!(level(80_000, 100_000), Level::Warn);
+        assert_eq!(level(99_999, 100_000), Level::Warn);
+        assert_eq!(level(100_000, 100_000), Level::Over);
+        assert_eq!(level(150_000, 100_000), Level::Over);
+        assert_eq!(level(10, 0), Level::Normal);
+        assert_eq!(percent(82_000, 100_000), 82);
+        assert_eq!(percent(99_999, 100_000), 99);
+    }
+
+    #[test]
+    fn formats_won_with_commas() {
+        assert_eq!(format_won(0), "0");
+        assert_eq!(format_won(999), "999");
+        assert_eq!(format_won(1_000), "1,000");
+        assert_eq!(format_won(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn message_matches_the_agreed_format() {
+        let input = AlertInput {
+            category: "편의점",
+            amount: 5_000,
+            merchant: "GS25 강남점",
+            month_total: 82_000,
+            month_limit: Some(100_000),
+            week_total: 31_500,
+        };
+        assert_eq!(
+            build_message(&input),
+            "⚠️ 한도 임박 편의점 5,000원 (GS25 강남점)\n이번 달 82,000원 / 100,000원 (82%)\n이번 주 전체 31,500원"
+        );
+        let over = AlertInput { month_total: 105_000, ..input };
+        assert!(build_message(&over).starts_with("🚨 한도 초과! 편의점 5,000원"));
+        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1 };
+        assert!(build_message(&calm).starts_with("편의점 5,000원 (GS25)"));
+        let unlimited = AlertInput { month_limit: None, ..calm };
+        assert!(build_message(&unlimited).contains("이번 달 10,000원 (한도 없음)"));
+    }
+
+    #[test]
+    fn long_merchant_is_truncated_with_ellipsis() {
+        let input = AlertInput {
+            category: "기타",
+            amount: 1_000,
+            merchant: "가나다라마바사아자차카타파하가나다라마바사아자차",
+            month_total: 1_000,
+            month_limit: Some(100_000),
+            week_total: 1_000,
+        };
+        assert!(build_message(&input).starts_with("기타 1,000원 (가나다라마바사아자차카타파하가나다라마바…)"));
+    }
+
+    fn at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn month_boundary_follows_seoul_time() {
+        // 2026-12-31 15:30 UTC = 2027-01-01 00:30 KST → 1월.
+        let (from, to) = month_bounds(at("2026-12-31T15:30:00Z"));
+        assert_eq!((from.as_str(), to.as_str()), ("2026-12-31 15:00:00", "2027-01-31 15:00:00"));
+        // 2026-12-31 14:30 UTC = 23:30 KST → 아직 12월.
+        let (from, to) = month_bounds(at("2026-12-31T14:30:00Z"));
+        assert_eq!((from.as_str(), to.as_str()), ("2026-11-30 15:00:00", "2026-12-31 15:00:00"));
+    }
+
+    #[test]
+    fn week_starts_on_monday_in_seoul() {
+        // 2026-12-07(월) 00:10 KST = 12-06 15:10 UTC → 이번 주 시작은 12-07 00:00 KST.
+        let (from, to) = week_bounds(at("2026-12-06T15:10:00Z"));
+        assert_eq!((from.as_str(), to.as_str()), ("2026-12-06 15:00:00", "2026-12-13 15:00:00"));
+        // 일요일 12-13 23:00 KST = 14:00 UTC → 같은 주.
+        let (from, _) = week_bounds(at("2026-12-13T14:00:00Z"));
+        assert_eq!(from, "2026-12-06 15:00:00");
+    }
+
+    #[test]
+    fn parses_human_entered_times_as_seoul() {
+        assert_eq!(parse_spent_at("2026-12-06 13:30").unwrap(), at("2026-12-06T04:30:00Z"));
+        assert_eq!(parse_spent_at("2026-12-06T13:30:15").unwrap(), at("2026-12-06T04:30:15Z"));
+        assert_eq!(parse_spent_at("2026-12-06").unwrap(), at("2026-12-06T03:00:00Z"));
+        assert_eq!(parse_spent_at("2026-12-06T13:30:00+09:00").unwrap(), at("2026-12-06T04:30:00Z"));
+        assert_eq!(parse_spent_at("어제"), None);
+        assert_eq!(kst_text("2026-12-06 04:30:00"), "2026-12-06 13:30");
+    }
+}

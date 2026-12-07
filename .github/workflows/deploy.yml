@@ -72,6 +72,9 @@ jobs:
           echo GOTOLIB_PUSH_ENABLED=${{ vars.GOTOLIB_PUSH_ENABLED || 'true' }} >> .env
           # Claude 커넥터(원격 MCP). repo variable MCP_PUBLIC_URL(예: https://mcp.tyange.com)을 만들면 켜진다.
           # 클라이언트 id는 비밀이 아니다(PKCE 공개 클라이언트) — Claude 커넥터 설정에 같은 값을 넣는다.
+          # 소비 한도 알림(텔레그램 봇). 둘 다 있을 때만 알림을 보내고, 없으면 결제 기록만 한다.
+          echo TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }} >> .env
+          echo TELEGRAM_CHAT_ID=${{ vars.TELEGRAM_CHAT_ID }} >> .env
           echo MCP_PUBLIC_URL=${{ vars.MCP_PUBLIC_URL }} >> .env
           echo MCP_OAUTH_CLIENT_ID=${{ vars.MCP_OAUTH_CLIENT_ID || 'tyange-claude' }} >> .env
           echo MCP_IMAGE_BASE_URL=${{ vars.MCP_IMAGE_BASE_URL }} >> .env

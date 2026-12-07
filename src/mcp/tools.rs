@@ -16,6 +16,7 @@ use tyange_cms_api::auth::authorization::AuthenticatedUser;
 
 use super::images::{ImageRehoster, RehostReport};
 use crate::models::{AppState, Tag, UpdatePostRequest, UploadPostRequest};
+use crate::spend::{self, NewSpend, Outcome, Telegram};
 use crate::utils::parse_tags;
 
 const DEFAULT_LIST_LIMIT: u32 = 20;
@@ -27,6 +28,8 @@ const CONFIRM_PREVIEW_CHARS: usize = 30;
 pub struct CmsTools {
     state: Arc<AppState>,
     images: Arc<ImageRehoster>,
+    /// 소비 한도 알림용. `TELEGRAM_*` 환경변수가 없으면 기록만 하고 알림은 보내지 않는다.
+    telegram: Option<Telegram>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -109,6 +112,38 @@ pub struct UpdateSectionArgs {
     pub base_updated_at: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RecordSpendArgs {
+    /// 가맹점명. 예: `GS25 강남점`. 카테고리는 서버가 이 이름으로 분류한다.
+    pub merchant: String,
+    /// 금액(원, 1 이상 정수).
+    pub amount: i64,
+    /// 카드 이름. 현금이면 `현금`. 없으면 비움.
+    pub card: Option<String>,
+    /// 결제 시각(한국 시간). `YYYY-MM-DD HH:MM` 또는 `YYYY-MM-DD`(그날 12:00). 없으면 지금. 미래는 안 된다.
+    pub spent_at: Option<String>,
+    /// 텔레그램으로 한도 알림을 보낼지. 기본: 시각을 안 줬으면 보내고, 줬으면(지난 결제) 보내지 않는다.
+    pub notify: Option<bool>,
+    /// 같은 가맹점·같은 금액이 10분 안에 이미 있으면 기본은 저장하지 않고 알린다. 사용자가 진짜 한 번 더 쓴 거라고 확인해 주면 true.
+    pub force: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListSpendArgs {
+    /// 가맹점명에 이 글자가 들어간 것만.
+    pub query: Option<String>,
+    /// 최대 개수(기본 20, 최대 100). 최신순.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteSpendArgs {
+    /// list_spend 가 준 spend_id.
+    pub spend_id: i64,
+    /// 지울 결제의 가맹점명을 정확히(list_spend 결과 그대로).
+    pub confirm_merchant: String,
+}
+
 const PORTFOLIO_SECTIONS_HELP: &str = "섹션별 JSON 모양:
 - meta: {\"slug\": \"dev\", \"version\": 1}
 - identity: {\"name\", \"email\", \"github_url\"}
@@ -123,6 +158,7 @@ impl CmsTools {
         Self {
             state,
             images,
+            telegram: Telegram::from_env(),
             tool_router: Self::tool_router(),
         }
     }
@@ -493,6 +529,171 @@ impl CmsTools {
             Err(err) => Ok(fail(err.to_string())),
         }
     }
+
+    #[tool(
+        description = "결제 1건을 소비 기록에 넣는다(현금·온라인 결제, 단축어가 놓친 결제). 서버가 가맹점명으로 카테고리를 분류하고, 그 결제가 속한 달의 카테고리 누적을 월 한도와 비교한 알림 문구를 돌려준다. 시각을 안 주면 지금이고 한도 알림이 텔레그램으로 간다. 지난 결제(spent_at)는 기본으로 알림을 보내지 않는다. 같은 가맹점·금액이 10분 안에 있으면 저장하지 않고 recorded:false 로 알리니, 사용자에게 진짜 또 쓴 건지 물은 뒤 force:true 로 다시 부른다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+    )]
+    async fn record_spend(
+        &self,
+        Parameters(args): Parameters<RecordSpendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let merchant = args.merchant.trim();
+        if merchant.is_empty() || merchant.chars().count() > 200 {
+            return Ok(fail("merchant 는 1~200자여야 합니다."));
+        }
+        if args.amount <= 0 {
+            return Ok(fail("amount 는 1 이상의 정수(원)여야 합니다."));
+        }
+        let card = args.card.unwrap_or_default();
+        if card.trim().chars().count() > 100 {
+            return Ok(fail("card 는 100자 이하여야 합니다."));
+        }
+        let now = chrono::Utc::now();
+        let spent_at = match args.spent_at.as_deref() {
+            None => now,
+            Some(raw) => match spend::parse_spent_at(raw) {
+                Some(at) if spend::is_in_future(at, now) => {
+                    return Ok(fail("spent_at 이 미래입니다."));
+                }
+                Some(at) => at,
+                None => {
+                    return Ok(fail(
+                        "spent_at 은 `YYYY-MM-DD HH:MM` 또는 `YYYY-MM-DD`(한국 시간) 모양이어야 합니다.",
+                    ));
+                }
+            },
+        };
+        let outcome = spend::record(
+            &self.state.db,
+            self.telegram.as_ref(),
+            NewSpend {
+                merchant,
+                amount: args.amount,
+                card: card.trim(),
+                spent_at,
+                notify: default_notify(args.spent_at.is_some(), args.notify),
+                check_duplicate: !args.force.unwrap_or(false),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        Ok(ok_json(match outcome {
+            Outcome::Recorded(r) => serde_json::json!({
+                "recorded": true,
+                "spend_id": r.spend_id,
+                "category": r.category,
+                "amount": r.amount,
+                "month_total": r.month_total,
+                "month_limit": r.month_limit,
+                "week_total": r.week_total,
+                "level": match r.level {
+                    spend::Level::Normal => "normal",
+                    spend::Level::Warn => "warn",
+                    spend::Level::Over => "over",
+                },
+                "message": r.message,
+                "telegram_sent": r.notified,
+            }),
+            Outcome::Duplicate(d) => serde_json::json!({
+                "recorded": false,
+                "reason": "같은 가맹점·금액의 결제가 10분 안에 이미 있어 저장하지 않았습니다. 사용자가 진짜 한 번 더 쓴 거라고 하면 force:true 로 다시 부르세요.",
+                "existing": {
+                    "spend_id": d.spend_id,
+                    "spent_at": d.spent_at,
+                    "merchant": d.merchant,
+                    "amount": d.amount,
+                },
+            }),
+        }))
+    }
+
+    #[tool(
+        description = "최근 소비 기록(최신순). 입력 확인이나 지울 기록을 찾을 때 쓴다. 시각은 한국 시간.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_spend(
+        &self,
+        Parameters(args): Parameters<ListSpendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let limit = args.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let rows = spend::recent(&self.state.db, limit as i64, args.query.as_deref())
+            .await
+            .map_err(internal)?;
+        let spends: Vec<_> = rows
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "spend_id": r.spend_id,
+                    "spent_at": spend::kst_text(&r.spent_at),
+                    "merchant": r.merchant,
+                    "amount": r.amount,
+                    "card": r.card,
+                    "category": r.category,
+                })
+            })
+            .collect();
+        Ok(ok_json(serde_json::json!({ "spends": spends })))
+    }
+
+    #[tool(
+        description = "이번 달(한국 시간) 카테고리별 소비 누적, 월 한도 대비 퍼센트·단계(normal/warn/over), 이번 주(월요일 시작) 전체 합계.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_spend_summary(&self) -> Result<CallToolResult, ErrorData> {
+        let (rows, week_total) = spend::summary(&self.state.db, chrono::Utc::now())
+            .await
+            .map_err(internal)?;
+        let categories: Vec<_> = rows
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "category": r.category,
+                    "month_total": r.month_total,
+                    "month_limit": r.month_limit,
+                    "percent": r.percent,
+                    "level": match r.level {
+                        spend::Level::Normal => "normal",
+                        spend::Level::Warn => "warn",
+                        spend::Level::Over => "over",
+                    },
+                })
+            })
+            .collect();
+        Ok(ok_json(
+            serde_json::json!({ "categories": categories, "week_total": week_total }),
+        ))
+    }
+
+    #[tool(
+        description = "소비 기록 1건을 지운다. 되돌릴 수 없다. confirm_merchant 에 그 기록의 가맹점명을 정확히 넣어야 지워진다. 사용자가 지우라고 분명히 말했을 때만 쓴다.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn delete_spend(
+        &self,
+        Parameters(args): Parameters<DeleteSpendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let Some(row) = spend::find(&self.state.db, args.spend_id).await.map_err(internal)? else {
+            return Ok(fail("그 spend_id 의 기록이 없습니다."));
+        };
+        if args.confirm_merchant.trim() != row.merchant {
+            return Ok(fail(format!(
+                "confirm_merchant 가 맞지 않아 지우지 않았습니다. 이 기록의 가맹점명은 \"{}\" 입니다.",
+                row.merchant
+            )));
+        }
+        spend::delete(&self.state.db, row.spend_id).await.map_err(internal)?;
+        Ok(ok_json(serde_json::json!({
+            "deleted": row.spend_id,
+            "merchant": row.merchant,
+            "amount": row.amount,
+            "spent_at": spend::kst_text(&row.spent_at),
+        })))
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -501,7 +702,7 @@ impl ServerHandler for CmsTools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tyange-cms", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정을 한다. 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
+            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·조회·삭제·월 요약)을 한다. 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
         )
     }
 }
@@ -520,6 +721,11 @@ pub fn confirm_text(title: &str, content: &str) -> String {
         return title.to_string();
     }
     first_chars(content.trim(), CONFIRM_PREVIEW_CHARS)
+}
+
+/// 한도 알림을 보낼지. 결제 시각을 따로 줬으면(지난 결제) 기본은 보내지 않고, 명시하면 그 값을 따른다.
+pub fn default_notify(spent_at_given: bool, notify: Option<bool>) -> bool {
+    notify.unwrap_or(!spent_at_given)
 }
 
 fn first_chars(text: &str, n: usize) -> String {
@@ -577,4 +783,17 @@ fn fail(message: impl Into<String>) -> CallToolResult {
 
 fn internal(err: impl std::fmt::Display) -> ErrorData {
     ErrorData::internal_error(err.to_string(), None)
+}
+
+#[cfg(test)]
+mod spend_tool_tests {
+    use super::default_notify;
+
+    #[test]
+    fn past_payments_do_not_notify_unless_asked() {
+        assert!(default_notify(false, None));
+        assert!(!default_notify(true, None));
+        assert!(default_notify(true, Some(true)));
+        assert!(!default_notify(false, Some(false)));
+    }
 }

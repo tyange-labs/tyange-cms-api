@@ -967,7 +967,7 @@ impl WeddingApi {
 #[derive(Debug, serde::Deserialize, poem_openapi::Object)]
 pub struct CreateApiKeyRequest {
     pub name: String,
-    /// `admin`(관리 API까지) 또는 `user`(글·이미지 쓰기만).
+    /// `admin`(관리 API까지), `user`(글·이미지 쓰기만), `spend`(`POST /spend` 결제 기록만).
     pub role: String,
 }
 
@@ -1026,9 +1026,9 @@ impl ApiKeysApi {
                 StatusCode::BAD_REQUEST,
             ));
         }
-        if !matches!(payload.role.as_str(), "admin" | "user") {
+        if !matches!(payload.role.as_str(), "admin" | "user" | "spend") {
             return Err(poem::Error::from_string(
-                "role은 admin 또는 user여야 합니다.",
+                "role은 admin, user, spend 중 하나여야 합니다.",
                 StatusCode::BAD_REQUEST,
             ));
         }
