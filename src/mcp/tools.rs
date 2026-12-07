@@ -130,6 +130,14 @@ pub struct RecordSpendArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RecordSpendsArgs {
+    /// 등록할 결제 목록(1~100개). 각 항목은 record_spend 와 같다.
+    pub items: Vec<RecordSpendArgs>,
+}
+
+const MAX_BATCH_SPENDS: usize = 100;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListSpendArgs {
     /// 가맹점명에 이 글자가 들어간 것만.
     pub query: Option<String>,
@@ -562,81 +570,57 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "결제 1건을 소비 기록에 넣는다(현금·온라인 결제, 단축어가 놓친 결제). 서버가 가맹점명으로 카테고리를 분류하고, 그 결제가 속한 달의 카테고리 누적을 월 한도와 비교한 알림 문구를 돌려준다. 시각을 안 주면 지금이고 한도 알림이 텔레그램으로 간다. 지난 결제(spent_at)는 기본으로 알림을 보내지 않는다. 같은 가맹점·금액이 10분 안에 있으면 저장하지 않고 recorded:false 로 알리니, 사용자에게 진짜 또 쓴 건지 물은 뒤 force:true 로 다시 부른다.",
+        description = "결제 1건을 소비 기록에 넣는다(현금·온라인 결제, 단축어가 놓친 결제, 소비 알림 캡처). 서버가 가맹점명으로 카테고리를 분류하고, 그 결제가 속한 달의 카테고리 누적을 월 한도와 비교한 알림 문구를 돌려준다. 시각을 안 주면 지금이고 한도 알림이 텔레그램으로 간다. 지난 결제(spent_at)는 기본으로 알림을 보내지 않는다. 같은 가맹점·금액이 10분 안에 있으면 저장하지 않고 recorded:false 로 알리니, 사용자에게 진짜 또 쓴 건지 물은 뒤 force:true 로 다시 부른다. 알림 캡처 이미지가 오면 가맹점·금액·시각(spent_at)을 읽어 등록하되, 승인취소·환불 알림은 등록하지 말고 list_spend 로 같은 기록을 찾아 지울지 사용자에게 묻는다. 숫자가 흐리게 읽히면 등록 전에 확인한다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
     )]
     async fn record_spend(
         &self,
         Parameters(args): Parameters<RecordSpendArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let merchant = args.merchant.trim();
-        if merchant.is_empty() || merchant.chars().count() > 200 {
-            return Ok(fail("merchant 는 1~200자여야 합니다."));
+        match self.record_one(args).await? {
+            Ok(value) => Ok(ok_json(value)),
+            Err(message) => Ok(fail(message)),
         }
-        if args.amount <= 0 {
-            return Ok(fail("amount 는 1 이상의 정수(원)여야 합니다."));
+    }
+
+    #[tool(
+        description = "결제 여러 건(최대 100)을 승인 한 번으로 소비 기록에 넣는다. 소비 알림 캡처에 알림이 여러 개 있거나 거래내역을 몰아서 입력할 때 쓴다. 한도 알림은 항목에 notify:true 를 명시하지 않으면 텔레그램으로 보내지 않는다(몰아 넣을 때 알림이 쏟아지지 않게). 각 항목은 record_spend 와 같은 인자(merchant, amount, card, spent_at, notify, force)이고, 결과는 항목마다 results 에 순서대로 나온다(recorded / duplicate / 오류). 일부가 실패하거나 중복이어도 나머지는 저장된다. 승인취소·환불 알림은 넣지 않는다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+    )]
+    async fn record_spends(
+        &self,
+        Parameters(args): Parameters<RecordSpendsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if args.items.is_empty() || args.items.len() > MAX_BATCH_SPENDS {
+            return Ok(fail(format!("items 는 1~{MAX_BATCH_SPENDS}개여야 합니다.")));
         }
-        let card = args.card.unwrap_or_default();
-        if card.trim().chars().count() > 100 {
-            return Ok(fail("card 는 100자 이하여야 합니다."));
-        }
-        let now = chrono::Utc::now();
-        let spent_at = match args.spent_at.as_deref() {
-            None => now,
-            Some(raw) => match spend::parse_spent_at(raw) {
-                Some(at) if spend::is_in_future(at, now) => {
-                    return Ok(fail("spent_at 이 미래입니다."));
+        let (mut recorded, mut duplicates, mut failed) = (0, 0, 0);
+        let mut results = Vec::new();
+        for (index, mut item) in args.items.into_iter().enumerate() {
+            // 몰아서 넣을 때는 텔레그램 알림을 기본으로 끈다.
+            item.notify = item.notify.or(Some(false));
+            match self.record_one(item).await? {
+                Ok(mut value) => {
+                    if value["recorded"] == true {
+                        recorded += 1;
+                    } else {
+                        duplicates += 1;
+                    }
+                    value["index"] = serde_json::json!(index);
+                    results.push(value);
                 }
-                Some(at) => at,
-                None => {
-                    return Ok(fail(
-                        "spent_at 은 `YYYY-MM-DD HH:MM` 또는 `YYYY-MM-DD`(한국 시간) 모양이어야 합니다.",
-                    ));
+                Err(message) => {
+                    failed += 1;
+                    results.push(serde_json::json!({ "index": index, "recorded": false, "error": message }));
                 }
-            },
-        };
-        let outcome = spend::record(
-            &self.state.db,
-            self.telegram.as_ref(),
-            NewSpend {
-                merchant,
-                amount: args.amount,
-                card: card.trim(),
-                spent_at,
-                notify: default_notify(args.spent_at.is_some(), args.notify),
-                check_duplicate: !args.force.unwrap_or(false),
-            },
-        )
-        .await
-        .map_err(internal)?;
-        Ok(ok_json(match outcome {
-            Outcome::Recorded(r) => serde_json::json!({
-                "recorded": true,
-                "spend_id": r.spend_id,
-                "category": r.category,
-                "amount": r.amount,
-                "month_total": r.month_total,
-                "month_limit": r.month_limit,
-                "week_total": r.week_total,
-                "level": match r.level {
-                    spend::Level::Normal => "normal",
-                    spend::Level::Warn => "warn",
-                    spend::Level::Over => "over",
-                },
-                "message": r.message,
-                "telegram_sent": r.notified,
-            }),
-            Outcome::Duplicate(d) => serde_json::json!({
-                "recorded": false,
-                "reason": "같은 가맹점·금액의 결제가 10분 안에 이미 있어 저장하지 않았습니다. 사용자가 진짜 한 번 더 쓴 거라고 하면 force:true 로 다시 부르세요.",
-                "existing": {
-                    "spend_id": d.spend_id,
-                    "spent_at": d.spent_at,
-                    "merchant": d.merchant,
-                    "amount": d.amount,
-                },
-            }),
-        }))
+            }
+        }
+        Ok(ok_json(serde_json::json!({
+            "recorded": recorded,
+            "duplicates": duplicates,
+            "failed": failed,
+            "results": results,
+        })))
     }
 
     #[tool(
@@ -886,13 +870,89 @@ impl CmsTools {
     }
 }
 
+impl CmsTools {
+    /// 결제 1건 검증·기록. 검증 오류는 `Ok(Err(메시지))`, 저장 오류는 `Err`.
+    async fn record_one(&self, args: RecordSpendArgs) -> Result<Result<serde_json::Value, String>, ErrorData> {
+        let merchant = args.merchant.trim();
+        if merchant.is_empty() || merchant.chars().count() > 200 {
+            return Ok(Err("merchant 는 1~200자여야 합니다.".to_string()));
+        }
+        if args.amount <= 0 {
+            return Ok(Err("amount 는 1 이상의 정수(원)여야 합니다.".to_string()));
+        }
+        let card = args.card.unwrap_or_default();
+        if card.trim().chars().count() > 100 {
+            return Ok(Err("card 는 100자 이하여야 합니다.".to_string()));
+        }
+        let now = chrono::Utc::now();
+        let spent_at = match args.spent_at.as_deref() {
+            None => now,
+            Some(raw) => match spend::parse_spent_at(raw) {
+                Some(at) if spend::is_in_future(at, now) => {
+                    return Ok(Err("spent_at 이 미래입니다.".to_string()));
+                }
+                Some(at) => at,
+                None => {
+                    return Ok(Err(
+                        "spent_at 은 `YYYY-MM-DD HH:MM` 또는 `YYYY-MM-DD`(한국 시간) 모양이어야 합니다.".to_string(),
+                    ));
+                }
+            },
+        };
+        let outcome = spend::record(
+            &self.state.db,
+            self.telegram.as_ref(),
+            NewSpend {
+                merchant,
+                amount: args.amount,
+                card: card.trim(),
+                spent_at,
+                notify: default_notify(args.spent_at.is_some(), args.notify),
+                check_duplicate: !args.force.unwrap_or(false),
+            },
+        )
+        .await
+        .map_err(internal)?;
+        Ok(Ok(match outcome {
+            Outcome::Recorded(r) => serde_json::json!({
+                "recorded": true,
+                "spend_id": r.spend_id,
+                "category": r.category,
+                "amount": r.amount,
+                "merchant": merchant,
+                "month_total": r.month_total,
+                "month_limit": r.month_limit,
+                "week_total": r.week_total,
+                "level": match r.level {
+                    spend::Level::Normal => "normal",
+                    spend::Level::Warn => "warn",
+                    spend::Level::Over => "over",
+                },
+                "message": r.message,
+                "telegram_sent": r.notified,
+            }),
+            Outcome::Duplicate(d) => serde_json::json!({
+                "recorded": false,
+                "reason": "같은 가맹점·금액의 결제가 10분 안에 이미 있어 저장하지 않았습니다. 사용자가 진짜 한 번 더 쓴 거라고 하면 force:true 로 다시 부르세요.",
+                "requested": { "merchant": merchant, "amount": args.amount },
+                "existing": {
+                    "spend_id": d.spend_id,
+                    "spent_at": d.spent_at,
+                    "merchant": d.merchant,
+                    "amount": d.amount,
+                },
+            }),
+        }))
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CmsTools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tyange-cms", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·조회·삭제·월 요약), 결제 기록 전용 API 키 발급·조회·폐기를 한다. 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
+            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·일괄 입력·조회·삭제·월 요약·한도·분류 규칙), 결제 기록 전용 API 키 발급·조회·폐기를 한다. 소비 알림 캡처 이미지가 오면 가맹점·금액·시각을 읽어 record_spend/record_spends 로 등록한다(승인취소·환불은 등록하지 않는다). 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
         )
     }
 }

@@ -13,6 +13,8 @@ use poem::Result;
 use sqlx::{query, query_as, query_scalar, SqlitePool};
 
 pub const DEFAULT_CATEGORY: &str = "기타";
+/// 단축어가 가맹점명을 비워 보낸 결제에 붙이는 이름(카테고리는 `기타`).
+pub const UNKNOWN_MERCHANT: &str = "가맹점 미확인";
 /// 한도의 이 비율(%) 이상이면 "임박".
 pub const WARN_PERCENT: i64 = 80;
 const MERCHANT_MAX_CHARS: usize = 20;

@@ -240,7 +240,6 @@ async fn bad_input_is_rejected_without_storing() {
         json!({ "merchant": "GS25", "amount": "무료" }),
         json!({ "merchant": "GS25", "amount": 0 }),
         json!({ "merchant": "GS25", "amount": null }),
-        json!({ "merchant": "  ", "amount": 1000 }),
         json!({ "merchant": "가".repeat(201), "amount": 1000 }),
     ] {
         let (status, _) = h.spend(&key, body.clone()).await;
@@ -336,4 +335,32 @@ async fn seed_v2_applies_once_to_an_already_seeded_database() {
         .await
         .unwrap();
     assert_eq!(revived, 0);
+}
+
+#[tokio::test]
+async fn a_blank_merchant_is_recorded_as_unknown() {
+    let h = harness(None).await;
+    let key = h.create_key("spend").await;
+    // 애플페이가 가맹점명을 비워 보내는 경우: 빈 문자열·공백·null·생략 모두 기록한다.
+    for (i, body) in [
+        json!({ "merchant": "", "amount": 1100 }),
+        json!({ "merchant": "   ", "amount": 1200 }),
+        json!({ "merchant": null, "amount": 1300 }),
+        json!({ "amount": 1400 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (status, resp) = h.spend(&key, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{i}: {body}");
+        assert_eq!(resp["data"]["category"], "기타");
+    }
+    let names: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE merchant = '가맹점 미확인'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(names, 4);
+    // 금액이 없으면 여전히 거부한다.
+    let (status, _) = h.spend(&key, json!({ "merchant": "", "amount": "무료" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
