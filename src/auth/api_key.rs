@@ -97,6 +97,132 @@ impl ApiKeyVerifier {
     }
 }
 
+// ───────────────────────── 발급·조회·폐기 (HTTP·MCP 공용) ─────────────────────────
+
+/// 사용자당 살아 있는(폐기하지 않은) 키 상한.
+pub const MAX_ACTIVE_API_KEYS: i64 = 20;
+pub const MAX_API_KEY_NAME_CHARS: usize = 50;
+/// 키에 줄 수 있는 역할. `admin`=관리 API까지, `user`=글·이미지 쓰기만, `spend`=`POST /spend` 결제 기록만.
+pub const API_KEY_ROLES: [&str; 3] = ["admin", "user", "spend"];
+
+#[derive(Debug)]
+pub enum KeyError {
+    BadName,
+    BadRole,
+    LimitReached,
+    Db(sqlx::Error),
+}
+
+impl From<sqlx::Error> for KeyError {
+    fn from(err: sqlx::Error) -> Self {
+        KeyError::Db(err)
+    }
+}
+
+pub struct CreatedKey {
+    pub api_key_id: i64,
+    pub name: String,
+    pub role: String,
+    /// 키 원문. 만들 때 한 번만 알 수 있다.
+    pub plaintext: String,
+    pub created_at: String,
+}
+
+pub struct KeyListing {
+    pub api_key_id: i64,
+    pub name: String,
+    pub role: String,
+    /// `tyk_` + 조회용 12자. 이것만으론 인증되지 않는다.
+    pub key_prefix: String,
+    pub created_at: String,
+    pub last_used_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+pub async fn create_key(
+    pool: &SqlitePool,
+    user_id: &str,
+    name: &str,
+    role: &str,
+) -> Result<CreatedKey, KeyError> {
+    let name = name.trim().to_string();
+    if name.is_empty() || name.chars().count() > MAX_API_KEY_NAME_CHARS {
+        return Err(KeyError::BadName);
+    }
+    if !API_KEY_ROLES.contains(&role) {
+        return Err(KeyError::BadRole);
+    }
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM api_keys WHERE user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    if active >= MAX_ACTIVE_API_KEYS {
+        return Err(KeyError::LimitReached);
+    }
+
+    let key = generate();
+    let (api_key_id, created_at): (i64, String) = query_as(
+        "INSERT INTO api_keys (user_id, name, key_lookup, key_hash, user_role)
+         VALUES (?, ?, ?, ?, ?)
+         RETURNING api_key_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', created_at), '')",
+    )
+    .bind(user_id)
+    .bind(&name)
+    .bind(&key.lookup)
+    .bind(&key.hash)
+    .bind(role)
+    .fetch_one(pool)
+    .await?;
+    Ok(CreatedKey {
+        api_key_id,
+        name,
+        role: role.to_string(),
+        plaintext: key.plaintext,
+        created_at,
+    })
+}
+
+/// 내 키 목록(폐기한 것 포함, 최신순). 원문은 없다.
+pub async fn list_keys(pool: &SqlitePool, user_id: &str) -> Result<Vec<KeyListing>, KeyError> {
+    let rows: Vec<(i64, String, String, String, String, Option<String>, Option<String>)> = query_as(
+        "SELECT api_key_id, name, user_role, key_lookup,
+                COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', created_at), ''),
+                strftime('%Y-%m-%dT%H:%M:%SZ', last_used_at),
+                strftime('%Y-%m-%dT%H:%M:%SZ', revoked_at)
+         FROM api_keys WHERE user_id = ? ORDER BY api_key_id DESC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(api_key_id, name, role, lookup, created_at, last_used_at, revoked_at)| KeyListing {
+            api_key_id,
+            name,
+            role,
+            key_prefix: format!("{KEY_PREFIX}{lookup}"),
+            created_at,
+            last_used_at,
+            revoked_at,
+        })
+        .collect())
+}
+
+/// 키를 폐기한다(행은 남기고 `revoked_at`만 채운다). 내 키가 아니거나 이미 폐기했으면 `false`.
+pub async fn revoke_key(pool: &SqlitePool, user_id: &str, api_key_id: i64) -> Result<bool, KeyError> {
+    let result = query(
+        "UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP
+         WHERE api_key_id = ? AND user_id = ? AND revoked_at IS NULL",
+    )
+    .bind(api_key_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1113,3 +1113,72 @@ async fn bad_spend_input_comes_back_as_a_tool_error() {
     let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
     assert_eq!(count, 0);
 }
+
+#[tokio::test]
+async fn api_key_tools_create_spend_keys_list_and_revoke() {
+    use tyange_cms_api::auth::api_key::ApiKeyVerifier;
+
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    let verifier = ApiKeyVerifier::new(h.pool.clone());
+
+    let (is_error, text) = h
+        .call(&access, "create_api_key", json!({ "name": "iphone-shortcut" }))
+        .await;
+    assert!(!is_error, "{text}");
+    let created: Value = serde_json::from_str(&text).unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    assert!(key.starts_with("tyk_"));
+    assert_eq!(created["role"], "spend");
+    let id = created["api_key_id"].as_i64().unwrap();
+
+    // 이 키는 실제로 인증되고, 역할은 spend다.
+    let user = verifier.verify(&key).await.expect("새 키는 인증된다");
+    assert_eq!(user.role, "spend");
+
+    // 목록에는 원문이 없다.
+    let (_, text) = h.call(&access, "list_api_keys", json!({})).await;
+    assert!(!text.contains(&key), "목록에 키 원문이 나오면 안 된다");
+    let listed: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(listed["keys"][0]["name"], "iphone-shortcut");
+    assert_eq!(listed["keys"][0]["key_prefix"], key[..16]);
+
+    // 이름이 틀리면 폐기하지 않는다.
+    let (is_error, text) = h
+        .call(&access, "revoke_api_key", json!({ "api_key_id": id, "confirm_name": "다른 이름" }))
+        .await;
+    assert!(is_error && text.contains("iphone-shortcut"), "{text}");
+    assert!(verifier.verify(&key).await.is_some());
+
+    // 맞으면 폐기되고 그 키는 더 인증되지 않는다. 한 번 더 폐기하면 오류.
+    let (is_error, text) = h
+        .call(&access, "revoke_api_key", json!({ "api_key_id": id, "confirm_name": "iphone-shortcut" }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert!(verifier.verify(&key).await.is_none());
+    let (is_error, _) = h
+        .call(&access, "revoke_api_key", json!({ "api_key_id": id, "confirm_name": "iphone-shortcut" }))
+        .await;
+    assert!(is_error);
+}
+
+#[tokio::test]
+async fn api_key_tool_rejects_bad_names_and_cannot_pick_a_role() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    for name in ["  ".to_string(), "가".repeat(51)] {
+        let (is_error, _) = h.call(&access, "create_api_key", json!({ "name": name })).await;
+        assert!(is_error);
+    }
+    // role 인자를 보내도 무시되고 spend 키만 만들어진다(admin 키를 MCP로 만들 수 없다).
+    let (is_error, text) = h
+        .call(&access, "create_api_key", json!({ "name": "sneaky", "role": "admin" }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["role"], "spend");
+    let admins: i64 = query_scalar("SELECT COUNT(*) FROM api_keys WHERE user_role = 'admin'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(admins, 0);
+}

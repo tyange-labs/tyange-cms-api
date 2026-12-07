@@ -208,6 +208,9 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
   HTTP와 같은 `spend::record`를 쓴다(결제 시각이 속한 달·주 기준으로 누적·문구 계산). **지난 결제(`spent_at`을 준 경우)는 기본으로 텔레그램 알림을 안 보낸다**(`notify:true`로 켬) — 지난달 기록 때문에 "한도 임박"이 울리지 않게.
   **중복 방지는 MCP에만**: 같은 가맹점(대소문자 무시)·금액이 10분 안에 있으면 저장하지 않고 `recorded:false`를 돌려주고, 사용자가 확인하면 `force:true`. `POST /spend`(단축어)는 연속 결제를 막으면 안 돼서 검사하지 않는다.
   텔레그램은 `CmsTools::new`가 `TELEGRAM_*` 환경변수에서 읽는다(MCP 테스트는 환경변수가 없어 `telegram_sent:false`). 알림 문구 자체는 `spend_api_test.rs`의 가짜 텔레그램으로 검증.
+- **MCP로 키 발급(2026-12)**: `create_api_key`(이름만 받고 **역할은 `spend` 고정** — `role` 인자를 보내도 무시)·`list_api_keys`(읽기 전용, 원문 없음)·`revoke_api_key`(파괴적, `confirm_name`에 키 이름을 정확히).
+  기존 원칙("키로는 키를 못 만든다", HTTP는 로그인 JWT만)은 그대로고, MCP는 패스키로 승인한 admin OAuth 토큰이라 허용했다. 대신 **MCP가 admin·user 키를 만들 수 없게** 했다 — 프롬프트 인젝션으로 권한 있는 키를 뽑지 못하게(admin·user 키는 tyange-cms `/api-keys`에서).
+  키 원문은 만들 때의 도구 응답에 한 번 실려 대화 기록에 남는다. 발급·조회·폐기 로직은 HTTP·MCP가 `auth::api_key::{create_key,list_keys,revoke_key}`를 같이 쓴다(상한 20개·이름 50자·역할 검사 한 곳).
 - 아직 안 한 것: 텔레그램 웹훅(`/week`, `/limit`, `chat_id` 허용 목록), 단축어 쪽 중복 방지, 환불(음수) 처리 — 금액은 숫자만 읽어 양수로 기록된다.
 
 ## 현재 상태

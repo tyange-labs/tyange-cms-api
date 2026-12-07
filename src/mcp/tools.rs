@@ -12,6 +12,7 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::{Deserialize, Serialize};
 use sqlx::{query, Row};
+use tyange_cms_api::auth::api_key::{self, KeyError};
 use tyange_cms_api::auth::authorization::AuthenticatedUser;
 
 use super::images::{ImageRehoster, RehostReport};
@@ -142,6 +143,20 @@ pub struct DeleteSpendArgs {
     pub spend_id: i64,
     /// 지울 결제의 가맹점명을 정확히(list_spend 결과 그대로).
     pub confirm_merchant: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateApiKeyArgs {
+    /// 키 이름(1~50자). 어디에 쓰는 키인지 알아보게. 예: `iphone-shortcut`.
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RevokeApiKeyArgs {
+    /// list_api_keys 가 준 api_key_id.
+    pub api_key_id: i64,
+    /// 폐기할 키의 이름을 정확히(list_api_keys 결과 그대로).
+    pub confirm_name: String,
 }
 
 const PORTFOLIO_SECTIONS_HELP: &str = "섹션별 JSON 모양:
@@ -694,6 +709,110 @@ impl CmsTools {
             "spent_at": spend::kst_text(&row.spent_at),
         })))
     }
+
+    #[tool(
+        description = "결제 기록 전용(spend) API 키를 만든다. iPhone 단축어가 POST /spend 로 결제를 보낼 때 쓴다. 이 키로는 결제 기록만 되고 글·이미지·관리 API·키 관리는 안 된다. 키 원문(key)은 이 응답에서 한 번만 볼 수 있으니 사용자에게 그대로 전하고 저장하라고 알린다 — 다시 조회할 수 없다. 사용자가 키를 만들라고 분명히 말했을 때만 쓴다. 다른 역할(admin·user) 키는 이 도구로 만들 수 없다(tyange-cms 의 /api-keys 화면).",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+    )]
+    async fn create_api_key(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<CreateApiKeyArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let user = match user_of(&parts) {
+            Ok(user) => user,
+            Err(result) => return Ok(result),
+        };
+        match api_key::create_key(&self.state.db, &user.user_id, &args.name, "spend").await {
+            Ok(k) => Ok(ok_json(serde_json::json!({
+                "api_key_id": k.api_key_id,
+                "name": k.name,
+                "role": k.role,
+                "key": k.plaintext,
+                "created_at": k.created_at,
+                "note": "키 원문은 지금만 볼 수 있습니다. 단축어 헤더는 Authorization: Bearer <key>.",
+            }))),
+            Err(err) => Ok(fail(key_error_text(err))),
+        }
+    }
+
+    #[tool(
+        description = "내 API 키 목록(폐기한 것 포함, 최신순). 키 원문은 나오지 않고 이름·역할·앞부분(key_prefix)·마지막 사용 시각만 보인다.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_api_keys(
+        &self,
+        Extension(parts): Extension<Parts>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let user = match user_of(&parts) {
+            Ok(user) => user,
+            Err(result) => return Ok(result),
+        };
+        match api_key::list_keys(&self.state.db, &user.user_id).await {
+            Ok(keys) => {
+                let keys: Vec<_> = keys
+                    .into_iter()
+                    .map(|k| {
+                        serde_json::json!({
+                            "api_key_id": k.api_key_id,
+                            "name": k.name,
+                            "role": k.role,
+                            "key_prefix": k.key_prefix,
+                            "created_at": k.created_at,
+                            "last_used_at": k.last_used_at,
+                            "revoked_at": k.revoked_at,
+                        })
+                    })
+                    .collect();
+                Ok(ok_json(serde_json::json!({ "keys": keys })))
+            }
+            Err(err) => Ok(fail(key_error_text(err))),
+        }
+    }
+
+    #[tool(
+        description = "API 키를 폐기한다. 폐기하면 그 키를 쓰는 곳(단축어 등)이 바로 막히고 되돌릴 수 없다. confirm_name 에 그 키의 이름을 정확히 넣어야 폐기된다. 사용자가 폐기하라고 분명히 말했을 때만 쓴다.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn revoke_api_key(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<RevokeApiKeyArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let user = match user_of(&parts) {
+            Ok(user) => user,
+            Err(result) => return Ok(result),
+        };
+        let keys = match api_key::list_keys(&self.state.db, &user.user_id).await {
+            Ok(keys) => keys,
+            Err(err) => return Ok(fail(key_error_text(err))),
+        };
+        let Some(key) = keys
+            .iter()
+            .find(|k| k.api_key_id == args.api_key_id && k.revoked_at.is_none())
+        else {
+            return Ok(fail("폐기할 수 있는 그 api_key_id 의 키가 없습니다."));
+        };
+        if args.confirm_name.trim() != key.name {
+            return Ok(fail(format!(
+                "confirm_name 이 맞지 않아 폐기하지 않았습니다. 이 키의 이름은 \"{}\" 입니다.",
+                key.name
+            )));
+        }
+        match api_key::revoke_key(&self.state.db, &user.user_id, key.api_key_id).await {
+            Ok(true) => Ok(ok_json(serde_json::json!({
+                "revoked": key.api_key_id,
+                "name": key.name,
+                "role": key.role,
+            }))),
+            Ok(false) => Ok(fail("이미 폐기된 키입니다.")),
+            Err(err) => Ok(fail(key_error_text(err))),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -702,7 +821,7 @@ impl ServerHandler for CmsTools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tyange-cms", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·조회·삭제·월 요약)을 한다. 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
+            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·조회·삭제·월 요약), 결제 기록 전용 API 키 발급·조회·폐기를 한다. 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
         )
     }
 }
@@ -726,6 +845,18 @@ pub fn confirm_text(title: &str, content: &str) -> String {
 /// 한도 알림을 보낼지. 결제 시각을 따로 줬으면(지난 결제) 기본은 보내지 않고, 명시하면 그 값을 따른다.
 pub fn default_notify(spent_at_given: bool, notify: Option<bool>) -> bool {
     notify.unwrap_or(!spent_at_given)
+}
+
+fn key_error_text(err: KeyError) -> String {
+    match err {
+        KeyError::BadName => format!("이름은 1~{}자여야 합니다.", api_key::MAX_API_KEY_NAME_CHARS),
+        KeyError::BadRole => "허용되지 않는 역할입니다.".to_string(),
+        KeyError::LimitReached => format!(
+            "키는 최대 {}개까지 만들 수 있습니다. 안 쓰는 키를 폐기하세요.",
+            api_key::MAX_ACTIVE_API_KEYS
+        ),
+        KeyError::Db(e) => format!("키 처리 실패: {e}"),
+    }
 }
 
 fn first_chars(text: &str, n: usize) -> String {
