@@ -11,7 +11,7 @@ use chrono::Utc;
 use poem::http::StatusCode;
 use poem_openapi::{param::Query, payload::Json, types::Any, Object, OpenApi};
 
-use tyange_cms_api::auth::authorization::{ensure_admin, AuthGuard, AuthenticatedUser};
+use tyange_cms_api::auth::authorization::{ensure_dashboard, AuthGuard, AuthenticatedUser};
 use crate::models::{ApiResponse, AppState};
 use crate::spend::{self, Level, NewSpend, Outcome, Telegram};
 
@@ -90,6 +90,20 @@ pub struct LimitItem {
 #[derive(Debug, Object)]
 pub struct LimitList {
     pub limits: Vec<LimitItem>,
+}
+
+#[derive(Debug, Object)]
+pub struct AuditItem {
+    pub audit_id: i64,
+    pub at: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Object)]
+pub struct AuditList {
+    pub audit: Vec<AuditItem>,
 }
 
 /// 일정 한 줄. `expense`는 가용 금액에서 빼는 지출, `income`은 입금, `info`는 알림용.
@@ -268,7 +282,7 @@ impl SpendApi {
         }))
     }
 
-    /// 기간 안의 결제 목록(최신순). `from`·`to`는 한국 날짜 `YYYY-MM-DD`이고 `to`는 포함하지 않는다. 관리자 전용.
+    /// 기간 안의 결제 목록(최신순). `from`·`to`는 한국 날짜 `YYYY-MM-DD`이고 `to`는 포함하지 않는다. 관리자·대시보드 키 전용.
     #[oai(path = "/spend", method = "get")]
     async fn list_spends(
         &self,
@@ -277,7 +291,7 @@ impl SpendApi {
         to: Query<String>,
         limit: Query<Option<i64>>,
     ) -> poem::Result<Json<ApiResponse<SpendList>>> {
-        ensure_admin(&guard.0)?;
+        ensure_dashboard(&guard.0)?;
         let (Some(from_utc), Some(to_utc)) = (spend::kst_day_start_utc(&from.0), spend::kst_day_start_utc(&to.0)) else {
             return Err(bad_request("from·to 는 YYYY-MM-DD 여야 합니다."));
         };
@@ -300,10 +314,10 @@ impl SpendApi {
         Ok(Json(ApiResponse { status: true, data: Some(SpendList { spends }), message: None }))
     }
 
-    /// 카테고리 월 한도 전부. 관리자 전용.
+    /// 카테고리 월 한도 전부. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/limits", method = "get")]
     async fn list_limits(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<LimitList>>> {
-        ensure_admin(&guard.0)?;
+        ensure_dashboard(&guard.0)?;
         let limits = spend::all_limits(&self.state.db)
             .await
             .map_err(db_error)?
@@ -313,10 +327,10 @@ impl SpendApi {
         Ok(Json(ApiResponse { status: true, data: Some(LimitList { limits }), message: None }))
     }
 
-    /// 저장된 돈 계획. 아직 없으면 `plan: null`. 관리자 전용.
+    /// 저장된 돈 계획. 아직 없으면 `plan: null`. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/plan", method = "get")]
     async fn get_plan(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<PlanBody>>> {
-        ensure_admin(&guard.0)?;
+        ensure_dashboard(&guard.0)?;
         let plan = match spend::plan_json(&self.state.db).await.map_err(db_error)? {
             Some(json) => serde_json::from_str::<Plan>(&json).ok(),
             None => None,
@@ -324,10 +338,10 @@ impl SpendApi {
         Ok(Json(ApiResponse { status: true, data: Some(PlanBody { plan }), message: None }))
     }
 
-    /// 돈 계획을 통째로 저장한다(남기는 금액·보유금·일정). 관리자 전용.
+    /// 돈 계획을 통째로 저장한다(남기는 금액·보유금·일정). 관리자·대시보드 키 전용.
     #[oai(path = "/spend/plan", method = "put")]
     async fn put_plan(&self, guard: AuthGuard, body: Json<Plan>) -> poem::Result<Json<ApiResponse<PlanBody>>> {
-        ensure_admin(&guard.0)?;
+        ensure_dashboard(&guard.0)?;
         let mut plan = body.0;
         validate_plan(&plan).map_err(|m| bad_request(&m))?;
         for item in &mut plan.items {
@@ -337,13 +351,29 @@ impl SpendApi {
             poem::Error::from_string(format!("계획 직렬화 실패: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
         })?;
         spend::set_plan_json(&self.state.db, &json).await.map_err(db_error)?;
+        let actor = spend::actor_label(&self.state.db, &guard.0.user_id, guard.0.api_key_id).await;
+        let spend_items = plan.items.len();
+        spend::audit(&self.state.db, &actor, "계획 저장", &format!("일정 {spend_items}건, 주기 시작일 {}일", plan.cycle_start_day)).await;
         Ok(Json(ApiResponse { status: true, data: Some(PlanBody { plan: Some(plan) }), message: None }))
     }
 
-    /// 이번 달(KST) 카테고리별 누적과 한도 대비 비율, 이번 주 전체 합계. 관리자 전용.
+    /// 최근 변경 기록(최신순, 기본 50·최대 200). 누가·언제·무엇을. 금액 같은 상세 값은 싣지 않는다.
+    #[oai(path = "/spend/audit", method = "get")]
+    async fn list_audit(&self, guard: AuthGuard, limit: Query<Option<i64>>) -> poem::Result<Json<ApiResponse<AuditList>>> {
+        ensure_dashboard(&guard.0)?;
+        let limit = limit.0.unwrap_or(50).clamp(1, 200);
+        let rows = spend::list_audit(&self.state.db, limit).await.map_err(db_error)?;
+        let audit = rows
+            .into_iter()
+            .map(|r| AuditItem { audit_id: r.audit_id, at: spend::kst_iso(&r.at), actor: r.actor, action: r.action, summary: r.summary })
+            .collect();
+        Ok(Json(ApiResponse { status: true, data: Some(AuditList { audit }), message: None }))
+    }
+
+    /// 이번 달(KST) 카테고리별 누적과 한도 대비 비율, 이번 주 전체 합계. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/summary", method = "get")]
     async fn spend_summary(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<SpendSummary>>> {
-        ensure_admin(&guard.0)?;
+        ensure_dashboard(&guard.0)?;
         let (rows, week_total) = spend::summary(&self.state.db, Utc::now()).await.map_err(db_error)?;
         let categories = rows
             .into_iter()

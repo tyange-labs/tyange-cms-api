@@ -1305,3 +1305,26 @@ async fn record_spends_accepts_a_whole_month_in_one_call() {
     let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
     assert_eq!(count, 100);
 }
+
+#[tokio::test]
+async fn dashboard_key_tool_creates_a_dashboard_role_key_and_logs_it() {
+    use tyange_cms_api::auth::api_key::ApiKeyVerifier;
+
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    let (is_error, text) = h.call(&access, "create_dashboard_key", json!({ "name": "가족" })).await;
+    assert!(!is_error, "{text}");
+    let created: Value = serde_json::from_str(&text).unwrap();
+    let key = created["key"].as_str().unwrap().to_string();
+    assert_eq!(created["role"], "dashboard");
+    let user = ApiKeyVerifier::new(h.pool.clone()).verify(&key).await.expect("새 키는 인증된다");
+    assert_eq!(user.role, "dashboard");
+
+    let (action, summary): (String, String) =
+        sqlx::query_as("SELECT action, summary FROM spend_audit ORDER BY audit_id DESC LIMIT 1")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(action, "대시보드 키 발급");
+    assert!(summary.contains("가족") && !summary.contains(&key), "기록에 키 원문은 없다");
+}

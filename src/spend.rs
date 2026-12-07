@@ -190,6 +190,13 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_audit (
+            audit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL,
+            summary TEXT NOT NULL
+        )"#,
         r#"CREATE TABLE IF NOT EXISTS spend_rule (
             rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
             keyword TEXT NOT NULL UNIQUE,
@@ -815,6 +822,62 @@ pub async fn upsert_rule(pool: &SqlitePool, keyword: &str, category: &str) -> sq
     .execute(pool)
     .await?;
     Ok(before)
+}
+
+// ───────────────────────── 변경 기록(감사 로그) ─────────────────────────
+
+pub const AUDIT_SUMMARY_MAX_CHARS: usize = 200;
+
+/// 누가 했는지 사람이 읽게: API 키면 `키:<이름>`, 로그인이면 `계정:<아이디>`.
+pub async fn actor_label(pool: &SqlitePool, user_id: &str, api_key_id: Option<i64>) -> String {
+    if let Some(id) = api_key_id {
+        let name: Option<String> = query_scalar("SELECT name FROM api_keys WHERE api_key_id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+        if let Some(name) = name {
+            return format!("키:{name}");
+        }
+    }
+    format!("계정:{user_id}")
+}
+
+/// 변경 한 건을 남긴다. 기록 실패가 본 작업을 막지 않게 오류는 삼킨다(로그만).
+pub async fn audit(pool: &SqlitePool, actor: &str, action: &str, summary: &str) {
+    let summary: String = summary.chars().take(AUDIT_SUMMARY_MAX_CHARS).collect();
+    if let Err(err) = query("INSERT INTO spend_audit (actor, action, summary) VALUES (?, ?, ?)")
+        .bind(actor)
+        .bind(action)
+        .bind(summary)
+        .execute(pool)
+        .await
+    {
+        eprintln!("spend_audit 기록 실패: {err}");
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditRow {
+    pub audit_id: i64,
+    pub at: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+}
+
+pub async fn list_audit(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<AuditRow>> {
+    let rows: Vec<(i64, String, String, String, String)> = sqlx::query_as(
+        "SELECT audit_id, at, actor, action, summary FROM spend_audit ORDER BY audit_id DESC LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(audit_id, at, actor, action, summary)| AuditRow { audit_id, at, actor, action, summary })
+        .collect())
 }
 
 // ───────────────────────── 텔레그램 ─────────────────────────

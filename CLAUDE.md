@@ -220,6 +220,8 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
   `GET /spend/limits`, `GET /spend/plan`(저장 전에는 `plan: null`), `PUT /spend/plan`(통째 교체). 계획 = `{cycle_start_day 1~28, allowance_target, kept, holding, items[{date, title, amount, kind(expense|income|info)}], next_kept_note?}`이고
   `spend_meta`의 `plan` 키에 JSON으로 저장한다 — **금액은 코드·저장소가 아니라 DB에만 둔다**. 검증(날짜 형식·종류·금액 범위·항목 100개·메모 200자)이 틀리면 400/422이고 저장하지 않는다.
   프런트는 `천장 = kept + holding − (주기 안의 expense 합)`으로 "남은 돈"을 계산한다. 운영에 쓰려면 대시보드 도메인을 `main.rs` CORS 허용 origin에 넣어야 한다(로컬 `http://localhost:5173`은 이미 허용).
+- **대시보드 키·변경 기록(`feat/spend-audit-dashboard-key`)**: 키 역할 `dashboard`(`API_KEY_ROLES`)를 더했다. 이 역할과 `admin`만 위 대시보드 API(`ensure_dashboard`)를 쓰고, 결제 기록 `POST /spend`·글·이미지·키 관리는 안 된다. MCP `create_dashboard_key`로 발급한다(`create_api_key`는 `spend` 전용 그대로; 관리자 키는 MCP로 못 만든다). `AuthenticatedUser.api_key_id`가 키 인증일 때 채워져 변경 기록의 "누가"가 `키:<이름>`이 된다(JWT는 `계정:<아이디>`).
+  변경 기록은 `spend_audit`(at UTC·actor·action·summary≤200자)이고 `GET /spend/audit?limit`(기본 50·최대 200, 최신순)로 본다. **금액 같은 값은 요약에 싣지 않는다.** 남기는 곳: `PUT /spend/plan`, MCP `set_spend_limit`·`add_spend_rule`·`delete_spend`·`create_dashboard_key`(actor는 `MCP …`). 기록 실패는 본 작업을 막지 않는다.
 - 아직 안 한 것: 텔레그램 웹훅(`/week`, `/limit`, `chat_id` 허용 목록), 단축어 쪽 중복 방지, 환불(음수) 처리 — 금액은 숫자만 읽어 양수로 기록된다.
 
 ## 현재 상태

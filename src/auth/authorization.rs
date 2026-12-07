@@ -13,6 +13,8 @@ use crate::auth::jwt::Claims;
 pub struct AuthenticatedUser {
     pub user_id: String,
     pub role: String,
+    /// API 키로 인증했다면 그 키의 id(감사 로그에서 "누가"를 구분하는 데 쓴다). JWT면 `None`.
+    pub api_key_id: Option<i64>,
 }
 
 pub fn current_user(req: &Request) -> Result<&AuthenticatedUser, Error> {
@@ -58,6 +60,7 @@ fn jwt_user(token: &str) -> Option<AuthenticatedUser> {
     Some(AuthenticatedUser {
         user_id: token_data.claims.sub,
         role: token_data.claims.role,
+        api_key_id: None,
     })
 }
 
@@ -146,6 +149,18 @@ pub fn ensure_admin(user: &AuthenticatedUser) -> Result<(), Error> {
     } else {
         Err(Error::from_string(
             "관리자만 접근할 수 있습니다.",
+            StatusCode::FORBIDDEN,
+        ))
+    }
+}
+
+/// 대시보드(소비 조회·돈 계획 편집)는 관리자와 `dashboard` 역할 키가 쓸 수 있다.
+pub fn ensure_dashboard(user: &AuthenticatedUser) -> Result<(), Error> {
+    if matches!(user.role.as_str(), "admin" | "dashboard") {
+        Ok(())
+    } else {
+        Err(Error::from_string(
+            "대시보드 권한이 없습니다.",
             StatusCode::FORBIDDEN,
         ))
     }

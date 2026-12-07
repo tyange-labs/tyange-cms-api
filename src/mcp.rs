@@ -148,7 +148,7 @@ async fn authorize_and_call<E: Endpoint>(
     }
 
     req.extensions_mut()
-        .insert(AuthenticatedUser { user_id, role });
+        .insert(AuthenticatedUser { user_id, role, api_key_id: None });
     endpoint.call(req).await.map(IntoResponse::into_response)
 }
 
