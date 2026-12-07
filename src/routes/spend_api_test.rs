@@ -178,7 +178,7 @@ async fn telegram_failure_still_stores_the_payment() {
 async fn without_telegram_config_it_only_records() {
     let h = harness(None).await;
     let key = h.create_key("spend").await;
-    let (status, body) = h.spend(&key, json!({ "merchant": "동네 식당", "amount": 12000 })).await;
+    let (status, body) = h.spend(&key, json!({ "merchant": "알수없는상점", "amount": 12000 })).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["category"], "기타");
     assert_eq!(body["data"]["notified"], false);
@@ -256,7 +256,7 @@ async fn summary_lists_limits_and_unlimited_categories() {
     let key = h.create_key("spend").await;
     h.spend(&key, json!({ "merchant": "GS25", "amount": 85_000 })).await;
     query("DELETE FROM spend_limit WHERE category = '기타'").execute(&h.pool).await.unwrap();
-    h.spend(&key, json!({ "merchant": "동네 식당", "amount": 7000 })).await;
+    h.spend(&key, json!({ "merchant": "알수없는상점", "amount": 7000 })).await;
 
     let response = h
         .cli
@@ -293,4 +293,47 @@ async fn reinit_keeps_user_edits_to_limits_and_rules() {
         .await
         .unwrap();
     assert_eq!(daiso, 0, "지운 규칙이 재시작마다 되살아나면 안 된다");
+}
+
+#[tokio::test]
+async fn seed_v2_applies_once_to_an_already_seeded_database() {
+    let h = harness(None).await;
+
+    // 운영 DB 흉내: v1만 시드된 상태(v2 규칙·한도·버전 표시가 없다).
+    query("DELETE FROM spend_rule WHERE keyword IN ('씨유', '약국', '네이버페이')").execute(&h.pool).await.unwrap();
+    query("DELETE FROM spend_limit WHERE category IN ('의료', '간편결제')").execute(&h.pool).await.unwrap();
+    query("DELETE FROM spend_meta").execute(&h.pool).await.unwrap();
+    query("UPDATE spend_limit SET monthly_limit = 55000 WHERE category = '커피'").execute(&h.pool).await.unwrap();
+
+    init_db(&h.pool).await.unwrap();
+    let rule: i64 = query_scalar("SELECT COUNT(*) FROM spend_rule WHERE keyword IN ('씨유', '약국', '네이버페이')")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(rule, 3, "빠진 v2 규칙이 채워진다");
+    let limit: i64 = query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = '의료'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(limit, 100_000);
+    let coffee: i64 = query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = '커피'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(coffee, 55_000, "사용자가 고친 기존 한도는 그대로");
+
+    // 그 뒤 사용자가 지운 규칙·한도는 재시작해도 되살아나지 않는다.
+    query("DELETE FROM spend_rule WHERE keyword = '약국'").execute(&h.pool).await.unwrap();
+    query("DELETE FROM spend_limit WHERE category = '의료'").execute(&h.pool).await.unwrap();
+    init_db(&h.pool).await.unwrap();
+    let revived: i64 = query_scalar("SELECT COUNT(*) FROM spend_rule WHERE keyword = '약국'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(revived, 0);
+    let revived: i64 = query_scalar("SELECT COUNT(*) FROM spend_limit WHERE category = '의료'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(revived, 0);
 }

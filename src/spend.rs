@@ -60,6 +60,114 @@ const SEED_RULES: [(&str, &str); 28] = [
     ("KAKAO T", "택시"),
 ];
 
+/// 시드 v2(2026-12): 실제 결제 내역(현대카드·카카오 체크카드·통장)에서 `기타`로 떨어지던 가맹점을 분류한다.
+/// 이미 시드된 운영 DB에는 **한 번만** 적용한다(`spend_meta.seed_version`) — 그 뒤 사용자가 지운 규칙은 되살아나지 않는다.
+/// 여러 키워드가 맞으면 가장 긴 키워드가 이기므로 `무신사머니`(간편결제)가 `무신사`(쇼핑)를 이기고,
+/// `구글페이먼트`(구독)가 `토스페이`(간편결제)를 이긴다. `코레일유통 자판기`가 교통으로 가지 않게 `코레일`은 넣지 않았다.
+const SEED_V2_RULES: &[(&str, &str)] = &[
+    // 편의점: CU의 한글 표기가 빠져 있었다.
+    ("씨유", "편의점"),
+    ("지에스25", "편의점"),
+    // 커피
+    ("다방", "커피"),
+    ("이디야", "커피"),
+    ("빽다방", "커피"),
+    ("할리스", "커피"),
+    ("폴바셋", "커피"),
+    ("블루보틀", "커피"),
+    // 배달
+    ("배달의민족", "배달"),
+    ("배민", "배달"),
+    // 택시
+    ("우티", "택시"),
+    // 쇼핑
+    ("마트", "쇼핑"),
+    ("백화점", "쇼핑"),
+    ("더현대", "쇼핑"),
+    ("11번가", "쇼핑"),
+    ("지마켓", "쇼핑"),
+    ("G마켓", "쇼핑"),
+    ("옥션", "쇼핑"),
+    ("SSG", "쇼핑"),
+    ("오늘의집", "쇼핑"),
+    ("컬리", "쇼핑"),
+    // 의료·약국
+    ("약국", "의료"),
+    ("병원", "의료"),
+    ("의원", "의료"),
+    ("정신건강", "의료"),
+    ("치과", "의료"),
+    ("한의원", "의료"),
+    ("클리닉", "의료"),
+    ("내과", "의료"),
+    ("이비인후과", "의료"),
+    ("피부과", "의료"),
+    ("안과", "의료"),
+    ("정형외과", "의료"),
+    // 외식
+    ("파파존스", "외식"),
+    ("맥도날드", "외식"),
+    ("롯데리아", "외식"),
+    ("버거킹", "외식"),
+    ("맘스터치", "외식"),
+    ("서브웨이", "외식"),
+    ("도미노", "외식"),
+    ("피자", "외식"),
+    ("치킨", "외식"),
+    ("덮밥", "외식"),
+    ("베이커리", "외식"),
+    ("파리바게뜨", "외식"),
+    ("뚜레쥬르", "외식"),
+    ("젤라띠", "외식"),
+    ("만두", "외식"),
+    ("빵굼터", "외식"),
+    ("복호두", "외식"),
+    ("식당", "외식"),
+    ("김밥", "외식"),
+    ("국밥", "외식"),
+    ("분식", "외식"),
+    ("초밥", "외식"),
+    ("샤브", "외식"),
+    // 교통
+    ("티머니", "교통"),
+    ("후불교통", "교통"),
+    ("지하철", "교통"),
+    ("하이패스", "교통"),
+    ("주차", "교통"),
+    ("KTX", "교통"),
+    ("SRT", "교통"),
+    ("한국철도", "교통"),
+    // 구독
+    ("왓챠", "구독"),
+    ("넷플릭스", "구독"),
+    ("NETFLIX", "구독"),
+    ("스포티파이", "구독"),
+    ("SPOTIFY", "구독"),
+    ("유튜브", "구독"),
+    ("YOUTUBE", "구독"),
+    ("티빙", "구독"),
+    ("디즈니", "구독"),
+    ("APPLE.COM", "구독"),
+    ("구글페이먼트", "구독"),
+    // 간편결제·선결제 충전
+    ("네이버페이", "간편결제"),
+    ("카카오페이", "간편결제"),
+    ("무신사머니", "간편결제"),
+    ("PAYCO", "간편결제"),
+    ("토스페이", "간편결제"),
+];
+
+/// 시드 v2의 새 카테고리 월 한도(원). 기존 카테고리의 한도는 건드리지 않는다.
+const SEED_V2_LIMITS: &[(&str, i64)] = &[
+    ("의료", 100_000),
+    ("외식", 80_000),
+    ("교통", 40_000),
+    ("구독", 50_000),
+    ("간편결제", 150_000),
+];
+
+const SEED_VERSION: i64 = 2;
+
 pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
     use poem::error::InternalServerError;
     for ddl in [
@@ -75,6 +183,10 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
         r#"CREATE TABLE IF NOT EXISTS spend_limit (
             category TEXT PRIMARY KEY,
             monthly_limit INTEGER NOT NULL
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         )"#,
         r#"CREATE TABLE IF NOT EXISTS spend_rule (
             rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -112,6 +224,35 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
                 .await
                 .map_err(InternalServerError)?;
         }
+    }
+
+    // 시드 v2: 버전이 낮을 때 한 번만. 규칙은 키워드가 이미 있으면 건드리지 않는다.
+    let version: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'seed_version'")
+        .fetch_optional(pool)
+        .await
+        .map_err(InternalServerError)?;
+    if version.and_then(|v| v.parse::<i64>().ok()).unwrap_or(1) < SEED_VERSION {
+        for (keyword, category) in SEED_V2_RULES {
+            query("INSERT OR IGNORE INTO spend_rule (keyword, category) VALUES (?, ?)")
+                .bind(keyword)
+                .bind(category)
+                .execute(pool)
+                .await
+                .map_err(InternalServerError)?;
+        }
+        for (category, limit) in SEED_V2_LIMITS {
+            query("INSERT OR IGNORE INTO spend_limit (category, monthly_limit) VALUES (?, ?)")
+                .bind(category)
+                .bind(limit)
+                .execute(pool)
+                .await
+                .map_err(InternalServerError)?;
+        }
+        query("INSERT INTO spend_meta (key, value) VALUES ('seed_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .bind(SEED_VERSION.to_string())
+            .execute(pool)
+            .await
+            .map_err(InternalServerError)?;
     }
     Ok(())
 }
@@ -574,6 +715,57 @@ pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec
     Ok((rows, week_total(pool, now).await?))
 }
 
+// ───────────────────────── 한도·규칙 편집 ─────────────────────────
+
+pub const CATEGORY_MAX_CHARS: usize = 20;
+pub const KEYWORD_MAX_CHARS: usize = 30;
+pub const MAX_MONTHLY_LIMIT: i64 = 100_000_000;
+
+/// 카테고리 월 한도를 정하거나(`Some`) 없앤다(`None` → 그 카테고리는 "한도 없음"). 이전 값을 돌려준다.
+pub async fn set_limit(
+    pool: &SqlitePool,
+    category: &str,
+    monthly_limit: Option<i64>,
+) -> sqlx::Result<Option<i64>> {
+    let before = month_limit(pool, category).await?;
+    match monthly_limit {
+        Some(limit) => {
+            query(
+                "INSERT INTO spend_limit (category, monthly_limit) VALUES (?, ?)
+                 ON CONFLICT(category) DO UPDATE SET monthly_limit = excluded.monthly_limit",
+            )
+            .bind(category)
+            .bind(limit)
+            .execute(pool)
+            .await?;
+        }
+        None => {
+            query("DELETE FROM spend_limit WHERE category = ?")
+                .bind(category)
+                .execute(pool)
+                .await?;
+        }
+    }
+    Ok(before)
+}
+
+/// 분류 규칙을 더하거나 같은 키워드의 카테고리를 바꾼다. 이전 카테고리(있었다면)를 돌려준다.
+pub async fn upsert_rule(pool: &SqlitePool, keyword: &str, category: &str) -> sqlx::Result<Option<String>> {
+    let before: Option<String> = query_scalar("SELECT category FROM spend_rule WHERE keyword = ?")
+        .bind(keyword)
+        .fetch_optional(pool)
+        .await?;
+    query(
+        "INSERT INTO spend_rule (keyword, category) VALUES (?, ?)
+         ON CONFLICT(keyword) DO UPDATE SET category = excluded.category",
+    )
+    .bind(keyword)
+    .bind(category)
+    .execute(pool)
+    .await?;
+    Ok(before)
+}
+
 // ───────────────────────── 텔레그램 ─────────────────────────
 
 /// 텔레그램 봇 설정. 토큰은 환경변수에서만 읽고 로그·응답에 싣지 않는다.
@@ -624,7 +816,11 @@ mod tests {
     use super::*;
 
     fn rules() -> Vec<(String, String)> {
-        SEED_RULES.iter().map(|(k, c)| (k.to_string(), c.to_string())).collect()
+        SEED_RULES
+            .iter()
+            .chain(SEED_V2_RULES.iter())
+            .map(|(k, c)| (k.to_string(), c.to_string()))
+            .collect()
     }
 
     #[test]
@@ -645,7 +841,7 @@ mod tests {
         assert_eq!(classify("gs25 강남점", &r), "편의점");
         assert_eq!(classify("스타벅스 역삼", &r), "커피");
         assert_eq!(classify("카카오T 일반택시", &r), "택시");
-        assert_eq!(classify("동네 식당", &r), DEFAULT_CATEGORY);
+        assert_eq!(classify("알수없는상점", &r), DEFAULT_CATEGORY);
     }
 
     #[test]
@@ -747,5 +943,34 @@ mod tests {
         assert_eq!(parse_spent_at("2026-12-06T13:30:00+09:00").unwrap(), at("2026-12-06T04:30:00Z"));
         assert_eq!(parse_spent_at("어제"), None);
         assert_eq!(kst_text("2026-12-06 04:30:00"), "2026-12-06 13:30");
+    }
+
+    #[test]
+    fn real_merchants_from_statements_are_classified() {
+        let r = rules();
+        for (merchant, expected) in [
+            ("씨유영등포중앙점", "편의점"),
+            ("지에스(GS)25 구로지타워몰점", "편의점"),
+            ("한시까지약국", "의료"),
+            ("변재영정신건강의학과의원", "의료"),
+            ("모바일티머니선불형", "교통"),
+            ("(주) 스마트로 - 파파존스당산점", "외식"),
+            ("덮밥장사장구로지타워몰점", "외식"),
+            ("장호덕손만두", "외식"),
+            ("나이스 - 왓챠", "구독"),
+            ("네이버페이", "간편결제"),
+            ("무신사머니", "간편결제"),
+            ("무신사 스탠다드", "쇼핑"),
+            ("토스페이먼츠 - 구글페이먼트코리아 유한회", "구독"),
+            ("ㅋㅋ다방", "커피"),
+            ("이마트24 구로점", "편의점"),
+            ("롯데마트맥스영등포점", "쇼핑"),
+            ("쿠팡이츠", "배달"),
+            ("더현대서울일반", "쇼핑"),
+        ] {
+            assert_eq!(classify(merchant, &r), expected, "{merchant}");
+        }
+        // 코레일유통 자판기는 교통이 아니다(키워드 `코레일`을 일부러 뺐다).
+        assert_eq!(classify("코레일유통자판기", &r), DEFAULT_CATEGORY);
     }
 }

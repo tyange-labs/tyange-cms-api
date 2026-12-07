@@ -159,6 +159,22 @@ pub struct RevokeApiKeyArgs {
     pub confirm_name: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetSpendLimitArgs {
+    /// 카테고리 이름. 예: `편의점`, `커피`. 없는 카테고리면 새로 만든다.
+    pub category: String,
+    /// 월 한도(원, 1 이상). 보내지 않으면(null) 그 카테고리의 한도를 없앤다 — 알림에 "한도 없음"으로 표시된다.
+    pub monthly_limit: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AddSpendRuleArgs {
+    /// 가맹점명에 들어 있으면 맞는 글자(대소문자 무시). 예: `씨유`. 여러 규칙이 맞으면 가장 긴 키워드가 이긴다.
+    pub keyword: String,
+    /// 그 가맹점을 넣을 카테고리. 한도가 있는 카테고리여야 월 한도 알림이 간다.
+    pub category: String,
+}
+
 const PORTFOLIO_SECTIONS_HELP: &str = "섹션별 JSON 모양:
 - meta: {\"slug\": \"dev\", \"version\": 1}
 - identity: {\"name\", \"email\", \"github_url\"}
@@ -812,6 +828,61 @@ impl CmsTools {
             Ok(false) => Ok(fail("이미 폐기된 키입니다.")),
             Err(err) => Ok(fail(key_error_text(err))),
         }
+    }
+
+    #[tool(
+        description = "소비 카테고리의 월 한도를 정하거나 바꾼다(monthly_limit 을 생략하면 한도를 없앤다). 이전 값을 돌려준다. 이미 기록된 결제의 카테고리는 바뀌지 않고, 이후 알림부터 새 한도로 비교한다. 사용자가 금액을 분명히 말했을 때만 쓴다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn set_spend_limit(
+        &self,
+        Parameters(args): Parameters<SetSpendLimitArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let category = args.category.trim();
+        if category.is_empty() || category.chars().count() > spend::CATEGORY_MAX_CHARS {
+            return Ok(fail(format!("category 는 1~{}자여야 합니다.", spend::CATEGORY_MAX_CHARS)));
+        }
+        if let Some(limit) = args.monthly_limit {
+            if !(1..=spend::MAX_MONTHLY_LIMIT).contains(&limit) {
+                return Ok(fail("monthly_limit 은 1 이상의 원 단위 정수여야 합니다."));
+            }
+        }
+        let before = spend::set_limit(&self.state.db, category, args.monthly_limit)
+            .await
+            .map_err(internal)?;
+        Ok(ok_json(serde_json::json!({
+            "category": category,
+            "monthly_limit": args.monthly_limit,
+            "previous_limit": before,
+        })))
+    }
+
+    #[tool(
+        description = "가맹점 분류 규칙을 더한다. 가맹점명에 keyword 가 들어 있으면 category 로 분류된다. 같은 키워드가 이미 있으면 카테고리를 바꾸고 이전 카테고리를 돌려준다. 이미 기록된 결제는 다시 분류하지 않는다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn add_spend_rule(
+        &self,
+        Parameters(args): Parameters<AddSpendRuleArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let keyword = args.keyword.trim();
+        let category = args.category.trim();
+        if keyword.is_empty() || keyword.chars().count() > spend::KEYWORD_MAX_CHARS {
+            return Ok(fail(format!("keyword 는 1~{}자여야 합니다.", spend::KEYWORD_MAX_CHARS)));
+        }
+        if category.is_empty() || category.chars().count() > spend::CATEGORY_MAX_CHARS {
+            return Ok(fail(format!("category 는 1~{}자여야 합니다.", spend::CATEGORY_MAX_CHARS)));
+        }
+        let before = spend::upsert_rule(&self.state.db, keyword, category)
+            .await
+            .map_err(internal)?;
+        let has_limit = spend::month_limit(&self.state.db, category).await.map_err(internal)?.is_some();
+        Ok(ok_json(serde_json::json!({
+            "keyword": keyword,
+            "category": category,
+            "previous_category": before,
+            "category_has_limit": has_limit,
+        })))
     }
 }
 
