@@ -215,6 +215,11 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
   이미 시드된 운영 DB에도 **한 번만** 들어가도록 `spend_meta.seed_version`(2)으로 막았다 — 그 뒤 사용자가 지운 규칙·한도는 되살아나지 않고, 기존 카테고리의 한도는 건드리지 않는다. `코레일`은 코레일유통 자판기가 교통으로 가서 일부러 뺐다.
   MCP 도구 `set_spend_limit`(`monthly_limit` 생략 시 한도 없앰, 이전 값 반환)·`add_spend_rule`(같은 키워드면 카테고리 변경, 이전 값 반환)로 SQL 없이 고친다. 이미 기록된 결제의 카테고리는 다시 분류하지 않는다.
 - **가맹점명이 빈 결제·알림 캡처 일괄 등록(2026-12-07, `feat/spend-blank-merchant-batch`)**: 애플페이가 가맹점명을 비워 보내도 `POST /spend`가 거부하지 않고 `가맹점 미확인`(카테고리 `기타`)으로 기록한다(`merchant`는 선택 필드, 200자 초과·금액 없음은 여전히 400). MCP `record_spends`(**최대 100건을 승인 한 번으로** 등록, 항목마다 recorded/duplicate/오류를 results로 돌려주고 일부 실패해도 나머지는 저장, 몰아 넣을 때 텔레그램이 쏟아지지 않게 `notify:true`를 명시하지 않으면 알림을 끈다)를 더했고, `record_spend`·서버 안내문에 **소비 알림 캡처 이미지를 읽어 등록하는 방법**(가맹점·금액·시각을 spent_at으로, 승인취소·환불은 등록하지 않고 `list_spend`로 찾아 지울지 묻기, 흐린 숫자는 확인)을 적었다. 이미지 읽기는 Claude가 하고 서버는 구조화된 값만 받는다(서버 OCR 없음).
+- **대시보드용 조회·계획 API(2026-12-07, `feat/spend-dashboard-api`)**: 프런트 `spend-web`(Vue 3·shadcn-vue, 별도 저장소 `~/dev/spend-web`)이 쓴다. 모두 **admin 전용**(`AuthGuard` + `ensure_admin`, `spend` 키는 403).
+  `GET /spend?from=YYYY-MM-DD&to=YYYY-MM-DD&limit=`(한국 날짜, **`from` 포함·`to` 미포함**, 최신순, 기본 200·최대 1000, 시각은 `2026-12-07T15:43:00+09:00` 형식 KST ISO — 저장은 UTC라 서버가 KST 자정 경계로 바꿔 거른다),
+  `GET /spend/limits`, `GET /spend/plan`(저장 전에는 `plan: null`), `PUT /spend/plan`(통째 교체). 계획 = `{cycle_start_day 1~28, allowance_target, kept, holding, items[{date, title, amount, kind(expense|income|info)}], next_kept_note?}`이고
+  `spend_meta`의 `plan` 키에 JSON으로 저장한다 — **금액은 코드·저장소가 아니라 DB에만 둔다**. 검증(날짜 형식·종류·금액 범위·항목 100개·메모 200자)이 틀리면 400/422이고 저장하지 않는다.
+  프런트는 `천장 = kept + holding − (주기 안의 expense 합)`으로 "남은 돈"을 계산한다. 운영에 쓰려면 대시보드 도메인을 `main.rs` CORS 허용 origin에 넣어야 한다(로컬 `http://localhost:5173`은 이미 허용).
 - 아직 안 한 것: 텔레그램 웹훅(`/week`, `/limit`, `chat_id` 허용 목록), 단축어 쪽 중복 방지, 환불(음수) 처리 — 금액은 숫자만 읽어 양수로 기록된다.
 
 ## 현재 상태

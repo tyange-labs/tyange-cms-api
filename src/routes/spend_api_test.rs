@@ -364,3 +364,178 @@ async fn a_blank_merchant_is_recorded_as_unknown() {
     let (status, _) = h.spend(&key, json!({ "merchant": "", "amount": "무료" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+// ───────────── 대시보드용 조회·계획 API ─────────────
+
+impl Harness {
+    async fn admin_get(&self, path: &str) -> (StatusCode, Value) {
+        let response = self.cli.get(path).header("Authorization", jwt("admin", "admin")).send().await;
+        let status = response.0.status();
+        let text = response.0.into_body().into_string().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn admin_put(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let response = self.cli.put(path).header("Authorization", jwt("admin", "admin")).body_json(&body).send().await;
+        let status = response.0.status();
+        let text = response.0.into_body().into_string().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+/// 저장 형식(UTC)으로 직접 넣는다. `utc`는 "YYYY-MM-DD HH:MM:SS".
+async fn insert_at(h: &Harness, utc: &str, merchant: &str, amount: i64, category: &str) {
+    query("INSERT INTO spend_log (spent_at, merchant, amount, card, category) VALUES (?, ?, ?, '체크', ?)")
+        .bind(utc)
+        .bind(merchant)
+        .bind(amount)
+        .bind(category)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn list_covers_kst_days_with_an_inclusive_start_and_exclusive_end() {
+    let h = harness(None).await;
+    // KST 12/10은 UTC 12/9 15:00 ~ 12/10 15:00
+    insert_at(&h, "2026-12-09 14:59:59", "전날 마지막 초", 1, "기타").await; // KST 12/9 23:59:59 → 밖
+    insert_at(&h, "2026-12-09 15:00:00", "12/10 첫 초", 2, "기타").await; // KST 12/10 00:00:00 → 안(포함)
+    insert_at(&h, "2026-12-09 15:30:00", "12/10 자정 직후", 3, "커피").await; // KST 00:30
+    insert_at(&h, "2026-12-10 14:59:59", "12/10 마지막 초", 4, "편의점").await; // KST 23:59:59 → 안
+    insert_at(&h, "2026-12-10 15:00:00", "12/11 첫 초", 5, "기타").await; // to=12/11 이면 밖
+
+    let (status, body) = h.admin_get("/spend?from=2026-12-10&to=2026-12-11").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body["data"]["spends"].as_array().unwrap();
+    let merchants: Vec<&str> = rows.iter().map(|r| r["merchant"].as_str().unwrap()).collect();
+    assert_eq!(merchants, ["12/10 마지막 초", "12/10 자정 직후", "12/10 첫 초"], "최신순, 끝 날짜는 포함하지 않는다");
+    assert_eq!(rows[2]["spent_at"], "2026-12-10T00:00:00+09:00", "KST 오프셋 ISO로 돌려준다");
+    assert_eq!(rows[0]["spent_at"], "2026-12-10T23:59:59+09:00");
+    assert_eq!(rows[1]["category"], "커피");
+}
+
+#[tokio::test]
+async fn list_respects_limit_and_rejects_bad_ranges() {
+    let h = harness(None).await;
+    for i in 0..5 {
+        insert_at(&h, &format!("2026-12-10 0{i}:00:00"), &format!("가게{i}"), 100 + i, "기타").await;
+    }
+    let (_, body) = h.admin_get("/spend?from=2026-12-01&to=2027-01-01&limit=2").await;
+    assert_eq!(body["data"]["spends"].as_array().unwrap().len(), 2);
+    for path in [
+        "/spend?from=12/10&to=2026-12-11",
+        "/spend?from=2026-12-11&to=2026-12-10",
+        "/spend?from=2026-12-10&to=2026-12-10",
+        "/spend?from=2026-13-40&to=2026-12-11",
+    ] {
+        let (status, _) = h.admin_get(path).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn dashboard_endpoints_are_admin_only() {
+    let h = harness(None).await;
+    let spend_key = h.create_key("spend").await;
+    let user_key = h.create_key("user").await;
+    for path in ["/spend?from=2026-12-01&to=2026-12-31", "/spend/limits", "/spend/plan"] {
+        h.cli.get(path).send().await.assert_status(StatusCode::UNAUTHORIZED);
+        for key in [&spend_key, &user_key] {
+            let r = h.cli.get(path).header("Authorization", format!("Bearer {key}")).send().await;
+            r.assert_status(StatusCode::FORBIDDEN);
+        }
+    }
+    let r = h
+        .cli
+        .put("/spend/plan")
+        .header("Authorization", format!("Bearer {spend_key}"))
+        .body_json(&json!({ "cycle_start_day": 10, "allowance_target": 1, "kept": 1, "holding": 1, "items": [] }))
+        .send()
+        .await;
+    r.assert_status(StatusCode::FORBIDDEN);
+    let stored: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(stored, 0, "거부된 요청은 아무것도 저장하지 않는다");
+}
+
+#[tokio::test]
+async fn limits_endpoint_lists_the_seeded_and_edited_limits() {
+    let h = harness(None).await;
+    query("UPDATE spend_limit SET monthly_limit = 123456 WHERE category = '커피'").execute(&h.pool).await.unwrap();
+    let (status, body) = h.admin_get("/spend/limits").await;
+    assert_eq!(status, StatusCode::OK);
+    let limits = body["data"]["limits"].as_array().unwrap();
+    let coffee = limits.iter().find(|l| l["category"] == "커피").unwrap();
+    assert_eq!(coffee["monthly_limit"], 123456);
+    assert!(limits.iter().any(|l| l["category"] == "의료"), "시드 v2 카테고리도 보인다");
+}
+
+fn sample_plan() -> Value {
+    json!({
+        "cycle_start_day": 10, "allowance_target": 400000, "kept": 1430000, "holding": 300000,
+        "items": [
+            { "date": "2026-12-10", "title": "  월급 입금  ", "amount": 1430000, "kind": "income" },
+            { "date": "2026-12-15", "title": "카드 결제", "amount": -1119204, "kind": "expense" }
+        ],
+        "next_kept_note": "다음 주기 남기는 금액 750,000원"
+    })
+}
+
+#[tokio::test]
+async fn plan_round_trips_and_trims_titles() {
+    let h = harness(None).await;
+    let (_, empty) = h.admin_get("/spend/plan").await;
+    assert_eq!(empty["data"]["plan"], Value::Null, "저장 전에는 null");
+
+    let (status, put) = h.admin_put("/spend/plan", sample_plan()).await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    assert_eq!(put["data"]["plan"]["items"][0]["title"], "월급 입금", "제목 앞뒤 공백을 지운다");
+
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["kept"], 1430000);
+    assert_eq!(got["data"]["plan"]["items"][1]["amount"], -1119204);
+    assert_eq!(got["data"]["plan"]["next_kept_note"], "다음 주기 남기는 금액 750,000원");
+
+    // 덮어쓰기(통째 교체)
+    let mut next = sample_plan();
+    next["kept"] = json!(750000);
+    next["items"] = json!([]);
+    h.admin_put("/spend/plan", next).await;
+    let (_, again) = h.admin_get("/spend/plan").await;
+    assert_eq!(again["data"]["plan"]["kept"], 750000);
+    assert_eq!(again["data"]["plan"]["items"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn plan_validation_rejects_bad_input_without_saving() {
+    let h = harness(None).await;
+    let mut cases: Vec<(&str, Value)> = Vec::new();
+    for (name, edit) in [
+        ("월급일 0", json!({ "cycle_start_day": 0 })),
+        ("월급일 29", json!({ "cycle_start_day": 29 })),
+        ("음수 남기는 금액", json!({ "kept": -1 })),
+        ("너무 큰 보유금", json!({ "holding": 1_000_000_001i64 })),
+        ("잘못된 날짜", json!({ "items": [{ "date": "12/15", "title": "x", "amount": -1, "kind": "expense" }] })),
+        ("없는 날짜", json!({ "items": [{ "date": "2026-02-31", "title": "x", "amount": -1, "kind": "expense" }] })),
+        ("빈 제목", json!({ "items": [{ "date": "2026-12-15", "title": "  ", "amount": -1, "kind": "expense" }] })),
+        ("알 수 없는 종류", json!({ "items": [{ "date": "2026-12-15", "title": "x", "amount": -1, "kind": "gift" }] })),
+        ("긴 메모", json!({ "next_kept_note": "가".repeat(201) })),
+    ] {
+        let mut plan = sample_plan();
+        for (k, v) in edit.as_object().unwrap() {
+            plan[k] = v.clone();
+        }
+        cases.push((name, plan));
+    }
+    let many: Vec<Value> = (0..101).map(|i| json!({ "date": "2026-12-15", "title": format!("항목{i}"), "amount": -1, "kind": "info" })).collect();
+    let mut over = sample_plan();
+    over["items"] = json!(many);
+    cases.push(("항목 101개", over));
+
+    for (name, body) in cases {
+        let (status, _) = h.admin_put("/spend/plan", body).await;
+        assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY, "{name}: {status}");
+    }
+    let stored: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(stored, 0, "검증에 실패한 계획은 저장되지 않는다");
+}

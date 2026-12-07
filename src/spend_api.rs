@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use poem::http::StatusCode;
-use poem_openapi::{payload::Json, types::Any, Object, OpenApi};
+use poem_openapi::{param::Query, payload::Json, types::Any, Object, OpenApi};
 
 use tyange_cms_api::auth::authorization::{ensure_admin, AuthGuard, AuthenticatedUser};
 use crate::models::{ApiResponse, AppState};
@@ -63,6 +63,109 @@ pub struct CategorySummary {
 pub struct SpendSummary {
     pub categories: Vec<CategorySummary>,
     pub week_total: i64,
+}
+
+#[derive(Debug, Object)]
+pub struct SpendItem {
+    pub spend_id: i64,
+    /// 한국 시간 오프셋이 붙은 ISO. 예: `2026-12-07T15:43:00+09:00`
+    pub spent_at: String,
+    pub merchant: String,
+    pub amount: i64,
+    pub card: String,
+    pub category: String,
+}
+
+#[derive(Debug, Object)]
+pub struct SpendList {
+    pub spends: Vec<SpendItem>,
+}
+
+#[derive(Debug, Object)]
+pub struct LimitItem {
+    pub category: String,
+    pub monthly_limit: i64,
+}
+
+#[derive(Debug, Object)]
+pub struct LimitList {
+    pub limits: Vec<LimitItem>,
+}
+
+/// 일정 한 줄. `expense`는 가용 금액에서 빼는 지출, `income`은 입금, `info`는 알림용.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Object)]
+pub struct PlanItem {
+    /// `YYYY-MM-DD`(한국 날짜)
+    pub date: String,
+    pub title: String,
+    /// 입금은 +, 지출은 -
+    pub amount: i64,
+    /// `expense` | `income` | `info`
+    pub kind: String,
+}
+
+/// 사용자가 정한 돈 계획. 금액은 코드·저장소가 아니라 DB에만 둔다.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Object)]
+pub struct Plan {
+    /// 월급일(주기가 시작하는 날), 1~28
+    pub cycle_start_day: i64,
+    /// 한 주기 용돈 목표(원)
+    pub allowance_target: i64,
+    /// 월급에서 남기는 금액(원)
+    pub kept: i64,
+    /// 이미 갖고 있는 보유금(원)
+    pub holding: i64,
+    pub items: Vec<PlanItem>,
+    pub next_kept_note: Option<String>,
+}
+
+#[derive(Debug, Object)]
+pub struct PlanBody {
+    /// 저장된 계획. 아직 없으면 null.
+    pub plan: Option<Plan>,
+}
+
+const MAX_LIST_LIMIT: i64 = 1000;
+const DEFAULT_LIST_LIMIT: i64 = 200;
+const MAX_PLAN_ITEMS: usize = 100;
+const MAX_MONEY: i64 = 1_000_000_000;
+
+fn valid_date(s: &str) -> bool {
+    spend::kst_day_start_utc(s).is_some() && s.len() == 10
+}
+
+/// 계획 입력 검증. 틀린 곳이 있으면 사람이 읽을 메시지.
+fn validate_plan(plan: &Plan) -> Result<(), String> {
+    if !(1..=28).contains(&plan.cycle_start_day) {
+        return Err("cycle_start_day 는 1~28 이어야 합니다.".into());
+    }
+    for (name, v) in [("allowance_target", plan.allowance_target), ("kept", plan.kept), ("holding", plan.holding)] {
+        if !(0..=MAX_MONEY).contains(&v) {
+            return Err(format!("{name} 은 0 이상 {MAX_MONEY} 이하여야 합니다."));
+        }
+    }
+    if plan.items.len() > MAX_PLAN_ITEMS {
+        return Err(format!("items 는 {MAX_PLAN_ITEMS}개 이하여야 합니다."));
+    }
+    for (i, item) in plan.items.iter().enumerate() {
+        if !valid_date(&item.date) {
+            return Err(format!("items[{i}].date 는 YYYY-MM-DD 여야 합니다."));
+        }
+        let title = item.title.trim();
+        if title.is_empty() || title.chars().count() > 60 {
+            return Err(format!("items[{i}].title 은 1~60자여야 합니다."));
+        }
+        if item.amount.abs() > MAX_MONEY {
+            return Err(format!("items[{i}].amount 가 너무 큽니다."));
+        }
+        if !matches!(item.kind.as_str(), "expense" | "income" | "info") {
+            return Err(format!("items[{i}].kind 는 expense, income, info 중 하나여야 합니다."));
+        }
+    }
+    if plan.next_kept_note.as_deref().is_some_and(|n| n.chars().count() > 200) {
+        return Err("next_kept_note 는 200자 이하여야 합니다.".into());
+    }
+    Ok(())
 }
 
 fn level_name(level: Level) -> &'static str {
@@ -163,6 +266,78 @@ impl SpendApi {
             }),
             message: None,
         }))
+    }
+
+    /// 기간 안의 결제 목록(최신순). `from`·`to`는 한국 날짜 `YYYY-MM-DD`이고 `to`는 포함하지 않는다. 관리자 전용.
+    #[oai(path = "/spend", method = "get")]
+    async fn list_spends(
+        &self,
+        guard: AuthGuard,
+        from: Query<String>,
+        to: Query<String>,
+        limit: Query<Option<i64>>,
+    ) -> poem::Result<Json<ApiResponse<SpendList>>> {
+        ensure_admin(&guard.0)?;
+        let (Some(from_utc), Some(to_utc)) = (spend::kst_day_start_utc(&from.0), spend::kst_day_start_utc(&to.0)) else {
+            return Err(bad_request("from·to 는 YYYY-MM-DD 여야 합니다."));
+        };
+        if from_utc >= to_utc {
+            return Err(bad_request("from 은 to 보다 앞이어야 합니다."));
+        }
+        let limit = limit.0.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let rows = spend::list_range(&self.state.db, &from_utc, &to_utc, limit).await.map_err(db_error)?;
+        let spends = rows
+            .into_iter()
+            .map(|r| SpendItem {
+                spend_id: r.spend_id,
+                spent_at: spend::kst_iso(&r.spent_at),
+                merchant: r.merchant,
+                amount: r.amount,
+                card: r.card,
+                category: r.category,
+            })
+            .collect();
+        Ok(Json(ApiResponse { status: true, data: Some(SpendList { spends }), message: None }))
+    }
+
+    /// 카테고리 월 한도 전부. 관리자 전용.
+    #[oai(path = "/spend/limits", method = "get")]
+    async fn list_limits(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<LimitList>>> {
+        ensure_admin(&guard.0)?;
+        let limits = spend::all_limits(&self.state.db)
+            .await
+            .map_err(db_error)?
+            .into_iter()
+            .map(|(category, monthly_limit)| LimitItem { category, monthly_limit })
+            .collect();
+        Ok(Json(ApiResponse { status: true, data: Some(LimitList { limits }), message: None }))
+    }
+
+    /// 저장된 돈 계획. 아직 없으면 `plan: null`. 관리자 전용.
+    #[oai(path = "/spend/plan", method = "get")]
+    async fn get_plan(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<PlanBody>>> {
+        ensure_admin(&guard.0)?;
+        let plan = match spend::plan_json(&self.state.db).await.map_err(db_error)? {
+            Some(json) => serde_json::from_str::<Plan>(&json).ok(),
+            None => None,
+        };
+        Ok(Json(ApiResponse { status: true, data: Some(PlanBody { plan }), message: None }))
+    }
+
+    /// 돈 계획을 통째로 저장한다(남기는 금액·보유금·일정). 관리자 전용.
+    #[oai(path = "/spend/plan", method = "put")]
+    async fn put_plan(&self, guard: AuthGuard, body: Json<Plan>) -> poem::Result<Json<ApiResponse<PlanBody>>> {
+        ensure_admin(&guard.0)?;
+        let mut plan = body.0;
+        validate_plan(&plan).map_err(|m| bad_request(&m))?;
+        for item in &mut plan.items {
+            item.title = item.title.trim().to_string();
+        }
+        let json = serde_json::to_string(&plan).map_err(|e| {
+            poem::Error::from_string(format!("계획 직렬화 실패: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
+        })?;
+        spend::set_plan_json(&self.state.db, &json).await.map_err(db_error)?;
+        Ok(Json(ApiResponse { status: true, data: Some(PlanBody { plan: Some(plan) }), message: None }))
     }
 
     /// 이번 달(KST) 카테고리별 누적과 한도 대비 비율, 이번 주 전체 합계. 관리자 전용.
