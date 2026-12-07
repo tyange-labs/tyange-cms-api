@@ -602,3 +602,51 @@ async fn audit_is_dashboard_only_and_rejected_plans_leave_no_trace() {
     let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_audit").fetch_one(&h.pool).await.unwrap();
     assert_eq!(n, 0, "거부된 편집은 기록하지 않는다");
 }
+
+#[tokio::test]
+async fn plan_keeps_a_valid_period_and_old_plans_have_none() {
+    let h = harness(None).await;
+    // 예전 형식(기간 필드 없음)으로 저장된 계획도 읽힌다.
+    query("INSERT INTO spend_meta (key, value) VALUES ('plan', ?)")
+        .bind(r#"{"cycle_start_day":10,"allowance_target":0,"kept":5,"holding":0,"items":[],"next_kept_note":null}"#)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert!(got["data"]["plan"]["period_start"].is_null());
+
+    let mut plan = small_plan();
+    plan["period_start"] = json!("2026-12-10");
+    plan["period_end"] = json!("2027-01-09");
+    let (status, _) = h.admin_put("/spend/plan", plan).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["period_start"], "2026-12-10");
+    assert_eq!(got["data"]["plan"]["period_end"], "2027-01-09");
+}
+
+#[tokio::test]
+async fn bad_periods_are_rejected_without_saving() {
+    let h = harness(None).await;
+    let cases = [
+        ("한쪽만", json!({ "period_start": "2026-12-10" })),
+        ("거꾸로", json!({ "period_start": "2026-12-10", "period_end": "2026-12-09" })),
+        ("날짜 아님", json!({ "period_start": "12/10", "period_end": "2026-12-20" })),
+        ("너무 김", json!({ "period_start": "2026-01-01", "period_end": "2027-12-31" })),
+    ];
+    for (name, extra) in cases {
+        let mut plan = small_plan();
+        for (k, v) in extra.as_object().unwrap() {
+            plan[k] = v.clone();
+        }
+        let (status, _) = h.admin_put("/spend/plan", plan).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}");
+    }
+    let stored: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(stored, 0);
+    // 하루짜리 기간은 괜찮다.
+    let mut ok = small_plan();
+    ok["period_start"] = json!("2026-12-10");
+    ok["period_end"] = json!("2026-12-10");
+    assert_eq!(h.admin_put("/spend/plan", ok).await.0, StatusCode::OK);
+}
