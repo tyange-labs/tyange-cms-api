@@ -52,4 +52,6 @@ mod upload_image_test;
 #[cfg(test)]
 mod wedding_guest_test;
 #[cfg(test)]
+mod dow4_api_test;
+#[cfg(test)]
 mod spend_api_test;

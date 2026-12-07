@@ -193,6 +193,16 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
 - 스펙은 서버를 띄운 채 `GET /api-docs/openapi.json`으로 받는다. Swagger UI는 `/api-docs`.
   별도 export 전용 바이너리는 안 만들었다 — DB 연결 없이 뽑고 싶어지면 그때 추가.
 
+## Dawn of War IV 가이드 API (2026-12, `feat/dow4`)
+프론트는 `dow4-guide`(Vue 3 SPA, Vapor 모드는 3.6 정식 전까지 쓰지 않기로 — 사용자 결정). 표·시드는 `src/dow4.rs`(lib·bin 양쪽에 `mod`, `init_db` 끝에서 호출),
+조회 API는 `src/dow4_api.rs::Dow4Api`, 테스트 `routes/dow4_api_test.rs`.
+- 표: `dow4_factions` · `dow4_units` · `dow4_unit_stats`(유닛×패치×항목 키-값) · `dow4_buildings` · `dow4_build_orders` · `dow4_build_steps`.
+- **시드는 출시(2026-12-03) 시점 개발사 진영 소개로 확인된 이름·종류·역할만**(진영 4, 유닛 59, 건물 10). 비용·체력 등 수치는 공개된 적이 없어 넣지 않았다 —
+  수치는 반드시 `patch_version`·`source_url`과 함께 `dow4_unit_stats`에 넣는다. 시드는 `INSERT OR IGNORE`라 재시작해도 고친 행을 덮지 않는다.
+- 공개 GET: `/dow4/factions`, `/dow4/factions/:id`, `/dow4/units?faction=&unit_type=`, `/dow4/units/:id`(+stats), `/dow4/buildings?faction=`,
+  `/dow4/builds?faction=`, `/dow4/builds/:id`(published만, draft는 404). 쓰기 API는 아직 없다 — 만들 때 `AuthGuard` + `ensure_admin`.
+- 남은 일: 운영 도메인이 정해지면 `main.rs` CORS에 추가(로컬 `localhost:5173`은 이미 허용).
+
 ## 소비 한도 알림 (2026-12, 텔레그램)
 애플페이 결제마다 iPhone 단축어("트랜잭션" 자동화)가 `POST /spend`로 가맹점·금액·카드를 보내면, 카테고리별 월 누적을 한도와 비교해 텔레그램 봇으로 알린다.
 모듈 `src/spend.rs`(표·시드·분류·임계·문구·기간·텔레그램, lib·bin 양쪽 `mod`, `init_db` 끝에서 표 생성), 라우트 `src/spend_api.rs::SpendApi`, 테스트 `routes/spend_api_test.rs` + `spend.rs` 단위 9개.

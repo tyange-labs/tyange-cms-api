@@ -1,6 +1,8 @@
 mod blog_feed;
 mod book_info;
 mod db;
+mod dow4;
+mod dow4_api;
 mod gotolib_push;
 mod mcp;
 mod middlewares;
@@ -43,6 +45,7 @@ use crate::routes::upload_image::upload_image;
 use crate::{models::AppState, routes::add_user::add_user};
 use db::init_db;
 use openapi::{ApiKeysApi, ImagesApi, PortfolioApi, PostsApi, TagsApi, WeddingApi};
+use dow4_api::Dow4Api;
 use poketry_api::PoketryApi;
 use spend_api::SpendApi;
 use poem::{
@@ -183,6 +186,9 @@ async fn main() -> Result<(), std::io::Error> {
                     state: state.clone(),
                 },
                 PoketryApi,
+                Dow4Api {
+                    state: state.clone(),
+                },
                 SpendApi {
                     state: state.clone(),
                     telegram: spend::Telegram::from_env(),

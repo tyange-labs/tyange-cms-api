@@ -487,6 +487,9 @@ pub async fn init_db(pool: &SqlitePool) -> Result<()> {
     let _ = query("DROP TABLE IF EXISTS craft_sync_posts").execute(pool).await;
     let _ = query("DROP TABLE IF EXISTS craft_sync_images").execute(pool).await;
 
+    // Dawn of War IV 가이드(dow4-guide) 표와 시드. 스키마·시드 설명은 src/dow4.rs.
+    crate::dow4::init_tables(pool).await?;
+
     // 소비 한도 알림 표와 시드(시드는 표가 비어 있을 때만). 설명은 src/spend.rs.
     crate::spend::init_tables(pool).await?;
 
