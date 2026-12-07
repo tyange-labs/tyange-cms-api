@@ -1284,7 +1284,24 @@ async fn record_spends_batches_a_screenshot_of_notifications() {
     // 개수 제한.
     let (is_error, _) = h.call(&access, "record_spends", json!({ "items": [] })).await;
     assert!(is_error);
-    let many: Vec<Value> = (0..21).map(|i| json!({ "merchant": format!("가게{i}"), "amount": 1000 })).collect();
+    let many: Vec<Value> = (0..101).map(|i| json!({ "merchant": format!("가게{i}"), "amount": 1000 })).collect();
     let (is_error, _) = h.call(&access, "record_spends", json!({ "items": many })).await;
     assert!(is_error);
+}
+
+#[tokio::test]
+async fn record_spends_accepts_a_whole_month_in_one_call() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    // 한 달치(100건) 거래내역을 승인 한 번으로 넣는다. 가맹점·금액이 모두 달라 중복으로 걸리지 않는다.
+    let items: Vec<Value> = (0..100)
+        .map(|i| json!({ "merchant": format!("GS25 {i}호점"), "amount": 1000 + i, "card": "카카오 체크", "spent_at": "2026-12-03 10:00" }))
+        .collect();
+    let (is_error, text) = h.call(&access, "record_spends", json!({ "items": items })).await;
+    assert!(!is_error, "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["recorded"], 100);
+    assert_eq!(out["failed"], 0);
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(count, 100);
 }

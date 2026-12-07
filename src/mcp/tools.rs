@@ -131,11 +131,11 @@ pub struct RecordSpendArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RecordSpendsArgs {
-    /// 등록할 결제 목록(1~20개). 각 항목은 record_spend 와 같다.
+    /// 등록할 결제 목록(1~100개). 각 항목은 record_spend 와 같다.
     pub items: Vec<RecordSpendArgs>,
 }
 
-const MAX_BATCH_SPENDS: usize = 20;
+const MAX_BATCH_SPENDS: usize = 100;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListSpendArgs {
@@ -584,7 +584,7 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "결제 여러 건(최대 20)을 한 번에 소비 기록에 넣는다. 소비 알림 캡처에 알림이 여러 개 있거나 몰아서 입력할 때 쓴다. 각 항목은 record_spend 와 같은 인자(merchant, amount, card, spent_at, notify, force)이고, 결과는 항목마다 results 에 순서대로 나온다(recorded / duplicate / 오류). 일부가 실패하거나 중복이어도 나머지는 저장된다. 승인취소·환불 알림은 넣지 않는다.",
+        description = "결제 여러 건(최대 100)을 승인 한 번으로 소비 기록에 넣는다. 소비 알림 캡처에 알림이 여러 개 있거나 거래내역을 몰아서 입력할 때 쓴다. 한도 알림은 항목에 notify:true 를 명시하지 않으면 텔레그램으로 보내지 않는다(몰아 넣을 때 알림이 쏟아지지 않게). 각 항목은 record_spend 와 같은 인자(merchant, amount, card, spent_at, notify, force)이고, 결과는 항목마다 results 에 순서대로 나온다(recorded / duplicate / 오류). 일부가 실패하거나 중복이어도 나머지는 저장된다. 승인취소·환불 알림은 넣지 않는다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
     )]
     async fn record_spends(
@@ -596,7 +596,9 @@ impl CmsTools {
         }
         let (mut recorded, mut duplicates, mut failed) = (0, 0, 0);
         let mut results = Vec::new();
-        for (index, item) in args.items.into_iter().enumerate() {
+        for (index, mut item) in args.items.into_iter().enumerate() {
+            // 몰아서 넣을 때는 텔레그램 알림을 기본으로 끈다.
+            item.notify = item.notify.or(Some(false));
             match self.record_one(item).await? {
                 Ok(mut value) => {
                     if value["recorded"] == true {
