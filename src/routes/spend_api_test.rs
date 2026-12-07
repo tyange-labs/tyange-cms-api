@@ -650,3 +650,36 @@ async fn bad_periods_are_rejected_without_saving() {
     ok["period_end"] = json!("2026-12-10");
     assert_eq!(h.admin_put("/spend/plan", ok).await.0, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn plan_items_may_repeat_monthly_and_old_items_still_load() {
+    let h = harness(None).await;
+    query("INSERT INTO spend_meta (key, value) VALUES ('plan', ?)")
+        .bind(r#"{"cycle_start_day":10,"allowance_target":0,"kept":5,"holding":0,"items":[{"date":"2026-12-20","title":"보험","amount":-10,"kind":"expense"}],"next_kept_note":null}"#)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert!(got["data"]["plan"]["items"][0]["repeat"].is_null(), "예전 일정은 반복 없음");
+
+    let mut plan = small_plan();
+    plan["items"] = json!([
+        { "date": "2026-12-31", "title": "월급", "amount": 10, "kind": "income", "repeat": "monthly" },
+        { "date": "2026-12-20", "title": "한 번", "amount": -1, "kind": "expense" },
+    ]);
+    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["items"][0]["repeat"], "monthly");
+}
+
+#[tokio::test]
+async fn unknown_repeat_rules_are_rejected_without_saving() {
+    let h = harness(None).await;
+    for rule in ["weekly", "", "yearly"] {
+        let mut plan = small_plan();
+        plan["items"] = json!([{ "date": "2026-12-20", "title": "x", "amount": -1, "kind": "expense", "repeat": rule }]);
+        assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::BAD_REQUEST, "{rule}");
+    }
+    let stored: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(stored, 0);
+}
