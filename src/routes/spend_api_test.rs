@@ -683,3 +683,25 @@ async fn unknown_repeat_rules_are_rejected_without_saving() {
     let stored: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
     assert_eq!(stored, 0);
 }
+
+#[tokio::test]
+async fn balance_at_round_trips_and_bad_values_are_rejected() {
+    let h = harness(None).await;
+    let mut plan = small_plan();
+    plan["balance_at"] = json!("2026-12-07T20:45:00+09:00");
+    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["balance_at"], "2026-12-07T20:45:00+09:00");
+
+    for bad in ["어제", "2026-12-07", "2026-12-07 20:45:00"] {
+        let mut plan = small_plan();
+        plan["balance_at"] = json!(bad);
+        assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // 예전 계획(필드 없음)은 balance_at 없이 읽힌다.
+    let mut old = small_plan();
+    old.as_object_mut().unwrap().remove("balance_at");
+    assert_eq!(h.admin_put("/spend/plan", old).await.0, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert!(got["data"]["plan"]["balance_at"].is_null());
+}
