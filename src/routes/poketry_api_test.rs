@@ -534,6 +534,14 @@ async fn weakness_rows_name_which_members_are_weak_resist_or_immune() {
     let charizard = data["team"].as_array().unwrap().iter().find(|p| p["name"] == json!("리자몽")).unwrap()["id"].clone();
     assert_eq!(rock["weak_ids"][0], charizard);
     assert_eq!(rock["weak4_count"], json!(1));
+    // 배율도 같이 온다: 리자몽은 바위 ×4, 위 `*_by`는 `*_ids`와 같은 순서다.
+    assert_eq!(rock["weak_by"][0], json!({ "pokemon_id": charizard, "multiplier": 4.0 }));
+    for r in rows {
+        for (by, ids) in [("weak_by", "weak_ids"), ("resist_by", "resist_ids")] {
+            let got: Vec<_> = r[by].as_array().unwrap().iter().map(|c| c["pokemon_id"].clone()).collect();
+            assert_eq!(got, r[ids].as_array().unwrap().clone());
+        }
+    }
 }
 
 fn rows(body: &str) -> Vec<Value> {
