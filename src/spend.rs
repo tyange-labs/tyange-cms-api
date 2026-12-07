@@ -362,6 +362,8 @@ pub struct AlertInput<'a> {
     /// 이 카테고리의 월 한도. 정해 두지 않았으면 `None`.
     pub month_limit: Option<i64>,
     pub week_total: i64,
+    /// 돈 계획이 있으면 지금 남은 돈·안전하게 쓸 수 있는 돈. 없으면 `None`(그 줄을 뺀다).
+    pub balance: Option<Balance>,
 }
 
 /// 알림 문구. 한도 80% 이상이면 `⚠️ 한도 임박`, 한도 이상이면 `🚨 한도 초과!`를 붙인다.
@@ -381,8 +383,11 @@ pub fn build_message(input: &AlertInput) -> String {
         ),
         None => format!("이번 달 {}원 (한도 없음)", format_won(input.month_total)),
     };
+    let balance_line = input.balance.map_or(String::new(), |b| {
+        format!("\n남은 돈 {}원 · 안전하게 쓸 수 있는 돈 {}원", format_won(b.now), format_won(b.safe))
+    });
     format!(
-        "{prefix}{} {}원 ({})\n{month_line}\n이번 주 전체 {}원",
+        "{prefix}{} {}원 ({}){balance_line}\n{month_line}\n이번 주 전체 {}원",
         input.category,
         format_won(input.amount),
         short_merchant(input.merchant),
@@ -595,6 +600,7 @@ pub async fn record(
     let month_total = month_total(pool, new.spent_at, &category).await?;
     let week_total = week_total(pool, new.spent_at).await?;
     let month_limit = month_limit(pool, &category).await?;
+    let balance = balance_snapshot(pool, Utc::now()).await.unwrap_or(None);
     let message = build_message(&AlertInput {
         category: &category,
         amount: new.amount,
@@ -602,6 +608,7 @@ pub async fn record(
         month_total,
         month_limit,
         week_total,
+        balance,
     });
     let level = month_limit.map_or(Level::Normal, |l| level(month_total, l));
 
@@ -880,6 +887,158 @@ pub async fn list_audit(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Audit
         .collect())
 }
 
+// ───────────────────────── 지금 남은 돈(알림용) ─────────────────────────
+// 화면(spend-web `lib/aggregate.ts`의 balanceSeries·lowPoint)과 같은 계산이다. 둘이 어긋나지 않게 함께 고친다.
+
+#[derive(serde::Deserialize)]
+struct PlanLite {
+    #[serde(default)]
+    cycle_start_day: i64,
+    #[serde(default)]
+    kept: i64,
+    #[serde(default)]
+    items: Vec<PlanItemLite>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    balance_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PlanItemLite {
+    date: String,
+    #[serde(default)]
+    amount: i64,
+    #[serde(default)]
+    kind: String,
+    repeat: Option<String>,
+}
+
+/// 알림에 싣는 두 금액. 음수일 수 있다(예정 지출이 잔액을 넘을 때).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Balance {
+    /// 오늘 끝까지 반영한 남은 돈
+    pub now: i64,
+    /// 오늘부터 기간 끝까지 예상 잔액의 최저점(안전하게 쓸 수 있는 돈)
+    pub safe: i64,
+}
+
+fn ymd(s: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().filter(|_| s.len() == 10)
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    let next = if m == 12 { NaiveDate::from_ymd_opt(y + 1, 1, 1) } else { NaiveDate::from_ymd_opt(y, m + 1, 1) };
+    next.and_then(|n| n.pred_opt()).map_or(28, |d| d.day())
+}
+
+/// 월급일 기준 주기(`[start, end)`). 일정에 기간이 없을 때만 쓴다.
+fn cycle_of(today: NaiveDate, start_day: i64) -> (NaiveDate, NaiveDate) {
+    let d = start_day.clamp(1, 28) as u32;
+    let (y, m) = if today.day() >= d {
+        (today.year(), today.month())
+    } else if today.month() == 1 {
+        (today.year() - 1, 12)
+    } else {
+        (today.year(), today.month() - 1)
+    };
+    let start = NaiveDate::from_ymd_opt(y, m, d).expect("day 1..=28");
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (start, NaiveDate::from_ymd_opt(ny, nm, d).expect("day 1..=28"))
+}
+
+/// 일정을 `[from, to)` 안의 (날짜, 부호 있는 금액)으로 펼친다. 매월 반복은 짧은 달에 말일로 당긴다.
+fn occurrences_lite(items: &[PlanItemLite], from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, i64)> {
+    let mut out = Vec::new();
+    for item in items {
+        let Some(first) = ymd(&item.date) else { continue };
+        let amount = match item.kind.as_str() {
+            "expense" => -item.amount.abs(),
+            "income" => item.amount.abs(),
+            _ => 0,
+        };
+        if item.repeat.as_deref() != Some("monthly") {
+            if first >= from && first < to {
+                out.push((first, amount));
+            }
+            continue;
+        }
+        let (mut y, mut m) = (first.year(), first.month());
+        for _ in 0..600 {
+            let day = first.day().min(days_in_month(y, m));
+            let Some(date) = NaiveDate::from_ymd_opt(y, m, day) else { break };
+            if date >= to {
+                break;
+            }
+            if date >= from && date >= first {
+                out.push((date, amount));
+            }
+            if m == 12 { y += 1; m = 1 } else { m += 1 }
+        }
+    }
+    out
+}
+
+/// 순수 계산: 계획(JSON)·결제 목록·오늘로 `Balance`를 구한다. 계획을 못 읽거나 기간이 이미 지났는데 기준 시각이 더 뒤면 `None`.
+fn balance_from(plan_json: &str, spends: &[(DateTime<Utc>, i64)], today: NaiveDate) -> Option<Balance> {
+    let plan: PlanLite = serde_json::from_str(plan_json).ok()?;
+    let (start, end) = match (plan.period_start.as_deref().and_then(ymd), plan.period_end.as_deref().and_then(ymd)) {
+        (Some(a), Some(b)) => (a, b.succ_opt()?),
+        _ => cycle_of(today, plan.cycle_start_day),
+    };
+    let anchor = plan.balance_at.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok());
+    let anchor_day = anchor.map(|a| a.with_timezone(&kst()).date_naive());
+
+    let mut paid: std::collections::BTreeMap<NaiveDate, i64> = Default::default();
+    for (at, amount) in spends {
+        let day = at.with_timezone(&kst()).date_naive();
+        if let Some(a) = anchor {
+            if *at <= a.with_timezone(&Utc) {
+                continue; // 센 시각 이전의 결제는 이미 잔액에 반영됐다
+            }
+        }
+        *paid.entry(day).or_default() += amount;
+    }
+    let mut planned: std::collections::BTreeMap<NaiveDate, i64> = Default::default();
+    for (date, amount) in occurrences_lite(&plan.items, start, end) {
+        if anchor_day.is_some_and(|a| date <= a) {
+            continue; // 센 날까지의 일정은 이미 잔액에 반영됐다고 본다
+        }
+        *planned.entry(date).or_default() += amount;
+    }
+
+    let mut balance = plan.kept;
+    let mut series = Vec::new();
+    let mut day = start;
+    while day < end {
+        if anchor_day.is_none_or(|a| day >= a) {
+            balance += planned.get(&day).copied().unwrap_or(0) - paid.get(&day).copied().unwrap_or(0);
+            series.push((day, balance));
+        }
+        day = day.succ_opt()?;
+    }
+    let last = series.last()?;
+    let now = series.iter().rev().find(|(d, _)| *d <= today).map_or(plan.kept, |(_, b)| *b);
+    let ahead: Vec<_> = series.iter().filter(|(d, _)| *d >= today).collect();
+    let safe = if ahead.is_empty() { last.1 } else { ahead.iter().map(|(_, b)| *b).min()? };
+    Some(Balance { now, safe })
+}
+
+/// 저장된 돈 계획과 기간 안의 결제로 지금 남은 돈을 구한다. 계획이 없으면 `None`.
+pub async fn balance_snapshot(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<Balance>> {
+    let Some(json) = plan_json(pool).await? else { return Ok(None) };
+    let rows: Vec<(String, i64)> = query_as("SELECT spent_at, amount FROM spend_log WHERE spent_at >= ?")
+        .bind(utc_text(now - chrono::Duration::days(450)))
+        .fetch_all(pool)
+        .await?;
+    let spends: Vec<(DateTime<Utc>, i64)> = rows
+        .into_iter()
+        .filter_map(|(at, amount)| {
+            NaiveDateTime::parse_from_str(&at, "%Y-%m-%d %H:%M:%S").ok().map(|n| (Utc.from_utc_datetime(&n), amount))
+        })
+        .collect();
+    Ok(balance_from(&json, &spends, now.with_timezone(&kst()).date_naive()))
+}
+
 // ───────────────────────── 텔레그램 ─────────────────────────
 
 /// 텔레그램 봇 설정. 토큰은 환경변수에서만 읽고 로그·응답에 싣지 않는다.
@@ -999,14 +1158,20 @@ mod tests {
             month_total: 82_000,
             month_limit: Some(100_000),
             week_total: 31_500,
+            balance: None,
         };
         assert_eq!(
             build_message(&input),
             "⚠️ 한도 임박 편의점 5,000원 (GS25 강남점)\n이번 달 82,000원 / 100,000원 (82%)\n이번 주 전체 31,500원"
         );
+        let with_balance = AlertInput { balance: Some(Balance { now: 303_410, safe: -12_000 }), ..input };
+        assert_eq!(
+            build_message(&with_balance),
+            "⚠️ 한도 임박 편의점 5,000원 (GS25 강남점)\n남은 돈 303,410원 · 안전하게 쓸 수 있는 돈 -12,000원\n이번 달 82,000원 / 100,000원 (82%)\n이번 주 전체 31,500원"
+        );
         let over = AlertInput { month_total: 105_000, ..input };
         assert!(build_message(&over).starts_with("🚨 한도 초과! 편의점 5,000원"));
-        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1 };
+        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1, balance: None };
         assert!(build_message(&calm).starts_with("편의점 5,000원 (GS25)"));
         let unlimited = AlertInput { month_limit: None, ..calm };
         assert!(build_message(&unlimited).contains("이번 달 10,000원 (한도 없음)"));
@@ -1021,8 +1186,57 @@ mod tests {
             month_total: 1_000,
             month_limit: Some(100_000),
             week_total: 1_000,
+            balance: None,
         };
         assert!(build_message(&input).starts_with("기타 1,000원 (가나다라마바사아자차카타파하가나다라마바…)"));
+    }
+
+    fn kst_at(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+    const PLAN: &str = r#"{"cycle_start_day":10,"allowance_target":0,"kept":1000,"holding":0,"items":[
+        {"date":"2026-12-10","title":"월급","amount":500,"kind":"income","repeat":"monthly"},
+        {"date":"2026-12-15","title":"카드","amount":-300,"kind":"expense"},
+        {"date":"2026-12-31","title":"원리금","amount":-100,"kind":"expense","repeat":"monthly"},
+        {"date":"2026-12-20","title":"메모","amount":0,"kind":"info"}],
+        "period_start":"2026-12-10","period_end":"2026-12-31"}"#;
+
+    #[test]
+    fn balance_without_anchor_counts_the_whole_period() {
+        let spends = [(kst_at("2026-12-12T10:00:00+09:00"), 40)];
+        // 12/12 끝: 1000 + 월급 500 − 40 = 1460, 이후 12/15 카드 −300, 12/31 원리금 −100
+        let b = balance_from(PLAN, &spends, day("2026-12-12")).unwrap();
+        assert_eq!(b.now, 1460);
+        assert_eq!(b.safe, 1060); // 앞으로의 최저점은 기간 끝(12/31)
+    }
+
+    #[test]
+    fn balance_with_anchor_ignores_earlier_spends_and_plans() {
+        let plan = PLAN.replace(r#""kept":1000"#, r#""kept":300,"balance_at":"2026-12-12T20:00:00+09:00""#);
+        let spends = [
+            (kst_at("2026-12-12T10:00:00+09:00"), 40), // 센 시각 이전
+            (kst_at("2026-12-12T21:00:00+09:00"), 30), // 센 뒤
+            (kst_at("2026-12-13T09:00:00+09:00"), 20),
+        ];
+        let b = balance_from(&plan, &spends, day("2026-12-13")).unwrap();
+        assert_eq!(b.now, 250); // 300 − 30 − 20
+        assert_eq!(b.safe, -150); // 12/15 카드 −300, 12/31 원리금 −100 (월급 12/10은 센 날 이전)
+    }
+
+    #[test]
+    fn monthly_items_clamp_to_the_last_day_and_missing_plan_yields_none() {
+        let items: Vec<PlanItemLite> = serde_json::from_str(r#"[{"date":"2026-12-31","amount":-1,"kind":"expense","repeat":"monthly"}]"#).unwrap();
+        let dates: Vec<_> = occurrences_lite(&items, day("2026-12-01"), day("2027-03-01")).into_iter().map(|(d, _)| d.to_string()).collect();
+        assert_eq!(dates, ["2026-12-31", "2027-01-31", "2027-02-28"]);
+        assert_eq!(balance_from("not json", &[], day("2026-12-12")), None);
+    }
+
+    #[test]
+    fn negative_amounts_are_formatted_with_a_minus() {
+        assert_eq!(format_won(-1234), "-1,234");
     }
 
     fn at(s: &str) -> DateTime<Utc> {
