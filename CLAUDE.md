@@ -193,6 +193,23 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
 - 스펙은 서버를 띄운 채 `GET /api-docs/openapi.json`으로 받는다. Swagger UI는 `/api-docs`.
   별도 export 전용 바이너리는 안 만들었다 — DB 연결 없이 뽑고 싶어지면 그때 추가.
 
+## 소비 한도 알림 (2026-12, 텔레그램)
+애플페이 결제마다 iPhone 단축어("트랜잭션" 자동화)가 `POST /spend`로 가맹점·금액·카드를 보내면, 카테고리별 월 누적을 한도와 비교해 텔레그램 봇으로 알린다.
+모듈 `src/spend.rs`(표·시드·분류·임계·문구·기간·텔레그램, lib·bin 양쪽 `mod`, `init_db` 끝에서 표 생성), 라우트 `src/spend_api.rs::SpendApi`, 테스트 `routes/spend_api_test.rs` + `spend.rs` 단위 9개.
+- 표 `spend_log`(UTC 문자열 시각)·`spend_limit`·`spend_rule`. 한도·규칙 시드는 **표가 비어 있을 때만** 들어간다(지운 규칙이 재시작마다 되살아나지 않게). 편집은 아직 SQL로만(`/limit` 봇 명령은 2단계).
+- **인증은 API 키의 새 역할 `spend`**(사용자 결정 — 기존 키 발급 기능 재사용). `POST /spend`는 `spend`·`admin` 키만. `spend` 키는 글·이미지 쓰기(`ensure_content_writer` 허용 목록)·`/spend/summary`·키 관리 전부 403이라 새도 피해가 결제 기록 오염에 그친다.
+  발급: tyange-cms `/api-keys` 또는 `POST /admin/api-keys {name, role: "spend"}`. 단축어 헤더는 `Authorization: Bearer tyk_…`.
+- `GET /spend/summary`: 관리자만. 이번 달(KST) 카테고리별 누적·퍼센트·단계, 이번 주(월요일 시작) 전체 합계.
+- 분류: 가맹점명(대소문자 무시)에 키워드가 포함되면 그 카테고리, 여러 개면 **가장 긴 키워드**(`쿠팡이츠`=배달이 `쿠팡`=쇼핑을 이김), 없으면 `기타`. `CU`처럼 짧은 키워드는 다른 단어에 우연히 맞을 수 있다.
+- 단계: 월 누적 ≥ 한도의 80% → `⚠️ 한도 임박`, ≥ 한도 → `🚨 한도 초과!`(정수 비교). 한도 행이 없는 카테고리는 접두어 없이 "(한도 없음)".
+- 텔레그램: `TELEGRAM_BOT_TOKEN`(GitHub secret)·`TELEGRAM_CHAT_ID`(GitHub vars, 개인 채팅 id — 혜원과 그룹으로 바꾸려면 이 값만) 둘 다 있을 때만 켜진다. 전송 실패는 요청을 실패시키지 않고 `notified:false`로만 알린다
+  (단축어가 재시도하면 같은 결제가 두 번 쌓이기 때문). 오류 로그에는 토큰이 든 URL을 찍지 않는다.
+- **MCP 도구(수동 입력, 2026-12)**: `record_spend`(가맹점·금액·카드·`spent_at`(한국 시간, 없으면 지금)·`notify`·`force`)·`list_spend`·`get_spend_summary`(읽기 전용)·`delete_spend`(파괴적, `confirm_merchant`에 가맹점명을 정확히).
+  HTTP와 같은 `spend::record`를 쓴다(결제 시각이 속한 달·주 기준으로 누적·문구 계산). **지난 결제(`spent_at`을 준 경우)는 기본으로 텔레그램 알림을 안 보낸다**(`notify:true`로 켬) — 지난달 기록 때문에 "한도 임박"이 울리지 않게.
+  **중복 방지는 MCP에만**: 같은 가맹점(대소문자 무시)·금액이 10분 안에 있으면 저장하지 않고 `recorded:false`를 돌려주고, 사용자가 확인하면 `force:true`. `POST /spend`(단축어)는 연속 결제를 막으면 안 돼서 검사하지 않는다.
+  텔레그램은 `CmsTools::new`가 `TELEGRAM_*` 환경변수에서 읽는다(MCP 테스트는 환경변수가 없어 `telegram_sent:false`). 알림 문구 자체는 `spend_api_test.rs`의 가짜 텔레그램으로 검증.
+- 아직 안 한 것: 텔레그램 웹훅(`/week`, `/limit`, `chat_id` 허용 목록), 단축어 쪽 중복 방지, 환불(음수) 처리 — 금액은 숫자만 읽어 양수로 기록된다.
+
 ## 현재 상태
 - 운영 중
 - **배포는 GitHub Actions(`.github/workflows/deploy.yml`)** (2026-11 확인). Forgejo 워크플로는 지웠고, 2026-11-27에 Forgejo 서버(git.tyange.com)와 러너·`ci-cache`도 서버에서 걷어냈다 — 아래 Forgejo·러너 캐시 이야기는 옛 기록이다.

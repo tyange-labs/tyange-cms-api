@@ -13,6 +13,8 @@ mod portfolio;
 mod posts;
 mod routes;
 mod services;
+mod spend;
+mod spend_api;
 mod utils;
 
 use dotenv::dotenv;
@@ -42,6 +44,7 @@ use crate::{models::AppState, routes::add_user::add_user};
 use db::init_db;
 use openapi::{ApiKeysApi, ImagesApi, PortfolioApi, PostsApi, TagsApi, WeddingApi};
 use poketry_api::PoketryApi;
+use spend_api::SpendApi;
 use poem::{
     delete,
     endpoint::StaticFilesEndpoint,
@@ -180,6 +183,10 @@ async fn main() -> Result<(), std::io::Error> {
                     state: state.clone(),
                 },
                 PoketryApi,
+                SpendApi {
+                    state: state.clone(),
+                    telegram: spend::Telegram::from_env(),
+                },
             ),
             "tyange-cms-api",
             "1.0",
