@@ -57,6 +57,14 @@ pub struct PokemonItem {
     pub capture_rate: u8,
 }
 
+/// 한 팀원이 어떤 공격 타입을 받는 배율.
+#[derive(Debug, Object)]
+#[oai(rename_all = "snake_case")]
+pub struct Contribution {
+    pub pokemon_id: u32,
+    pub multiplier: f32,
+}
+
 #[derive(Debug, Object)]
 #[oai(rename_all = "snake_case")]
 pub struct WeaknessRow {
@@ -79,6 +87,10 @@ pub struct WeaknessRow {
     pub resist_ids: Vec<u32>,
     /// 이 타입이 안 통하는 팀원의 포켓몬 id.
     pub immune_ids: Vec<u32>,
+    /// `weak_ids`와 같은 순서로, 각 팀원이 이 타입을 받는 배율(2 또는 4).
+    pub weak_by: Vec<Contribution>,
+    /// `resist_ids`와 같은 순서로, 각 팀원이 이 타입을 받는 배율(0.5 또는 0.25).
+    pub resist_by: Vec<Contribution>,
 }
 
 /// 타입별 약점·반감·무효인 팀원의 id를 채운다(`weakness_of`는 팀원 이름을 모르므로 응답 단계에서).
@@ -101,8 +113,10 @@ fn weakness_rows(weakness: &[poketry::Weakness], team: &[&Pokemon]) -> Vec<Weakn
             }
             weak.sort_by(|a, b| b.0.total_cmp(&a.0));
             resist.sort_by(|a, b| a.0.total_cmp(&b.0));
-            row.weak_ids = weak.into_iter().map(|x| x.1).collect();
-            row.resist_ids = resist.into_iter().map(|x| x.1).collect();
+            row.weak_ids = weak.iter().map(|x| x.1).collect();
+            row.resist_ids = resist.iter().map(|x| x.1).collect();
+            row.weak_by = weak.into_iter().map(|(m, id)| Contribution { pokemon_id: id, multiplier: m }).collect();
+            row.resist_by = resist.into_iter().map(|(m, id)| Contribution { pokemon_id: id, multiplier: m }).collect();
             row
         })
         .collect()
@@ -443,6 +457,8 @@ impl From<&poketry::Weakness> for WeaknessRow {
             weak_ids: Vec::new(),
             resist_ids: Vec::new(),
             immune_ids: Vec::new(),
+            weak_by: Vec::new(),
+            resist_by: Vec::new(),
         }
     }
 }
