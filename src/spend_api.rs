@@ -84,7 +84,10 @@ pub struct SpendList {
 #[derive(Debug, Object)]
 pub struct LimitItem {
     pub category: String,
+    /// 고정 금액 한도(원). 퍼센트 예산이면 0.
     pub monthly_limit: i64,
+    /// 퍼센트 예산이면 소비 가능 총액 대비 %. 고정 금액이면 없음.
+    pub budget_percent: Option<i64>,
 }
 
 #[derive(Debug, Object)]
@@ -371,7 +374,7 @@ impl SpendApi {
             .await
             .map_err(db_error)?
             .into_iter()
-            .map(|(category, monthly_limit)| LimitItem { category, monthly_limit })
+            .map(|(category, monthly_limit, budget_percent)| LimitItem { category, monthly_limit, budget_percent })
             .collect();
         Ok(Json(ApiResponse { status: true, data: Some(LimitList { limits }), message: None }))
     }
