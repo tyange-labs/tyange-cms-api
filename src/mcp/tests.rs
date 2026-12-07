@@ -1328,3 +1328,43 @@ async fn dashboard_key_tool_creates_a_dashboard_role_key_and_logs_it() {
     assert_eq!(action, "대시보드 키 발급");
     assert!(summary.contains("가족") && !summary.contains(&key), "기록에 키 원문은 없다");
 }
+
+#[tokio::test]
+async fn set_spend_limit_accepts_a_percent_budget_but_not_together_with_an_amount() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+
+    let (is_error, text) = h.call(&access, "set_spend_limit", json!({ "category": "커피", "percent": 15 })).await;
+    assert!(!is_error, "{text}");
+    let got: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(got["percent"], 15);
+    let (pct,): (Option<i64>,) = sqlx::query_as("SELECT limit_percent FROM spend_limit WHERE category = '커피'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(pct, Some(15));
+
+    for args in [
+        json!({ "category": "커피", "percent": 15, "monthly_limit": 1000 }),
+        json!({ "category": "커피", "percent": 0 }),
+        json!({ "category": "커피", "percent": 101 }),
+    ] {
+        let (is_error, _) = h.call(&access, "set_spend_limit", args).await;
+        assert!(is_error);
+    }
+    let (pct,): (Option<i64>,) = sqlx::query_as("SELECT limit_percent FROM spend_limit WHERE category = '커피'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(pct, Some(15), "거부된 요청은 값을 바꾸지 않는다");
+
+    // 고정 금액으로 되돌리면 퍼센트가 풀린다.
+    let (is_error, _) = h.call(&access, "set_spend_limit", json!({ "category": "커피", "monthly_limit": 30000 })).await;
+    assert!(!is_error);
+    let (amount, pct): (i64, Option<i64>) =
+        sqlx::query_as("SELECT monthly_limit, limit_percent FROM spend_limit WHERE category = '커피'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!((amount, pct), (30_000, None));
+}

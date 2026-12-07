@@ -171,8 +171,10 @@ pub struct RevokeApiKeyArgs {
 pub struct SetSpendLimitArgs {
     /// 카테고리 이름. 예: `편의점`, `커피`. 없는 카테고리면 새로 만든다.
     pub category: String,
-    /// 월 한도(원, 1 이상). 보내지 않으면(null) 그 카테고리의 한도를 없앤다 — 알림에 "한도 없음"으로 표시된다.
+    /// 고정 금액 한도(원, 1 이상). monthly_limit·percent 를 모두 보내지 않으면 그 카테고리의 한도를 없앤다 — 알림에 "한도 없음"으로 표시된다.
     pub monthly_limit: Option<i64>,
+    /// 퍼센트 예산(1~100): 돈 계획의 이번 기간 소비 가능 총액(이미 쓴 돈 + 안전하게 쓸 수 있는 돈)의 몇 %까지 쓸지. monthly_limit 와 함께 보낼 수 없다. 돈 계획이 없으면 기준 금액을 몰라 한도 없음처럼 동작한다.
+    pub percent: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -666,6 +668,7 @@ impl CmsTools {
                     "category": r.category,
                     "month_total": r.month_total,
                     "month_limit": r.month_limit,
+                    "budget_percent": r.budget_percent,
                     "percent": r.percent,
                     "level": match r.level {
                         spend::Level::Normal => "normal",
@@ -850,7 +853,7 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "소비 카테고리의 월 한도를 정하거나 바꾼다(monthly_limit 을 생략하면 한도를 없앤다). 이전 값을 돌려준다. 이미 기록된 결제의 카테고리는 바뀌지 않고, 이후 알림부터 새 한도로 비교한다. 사용자가 금액을 분명히 말했을 때만 쓴다.",
+        description = "소비 카테고리의 예산을 정하거나 바꾼다. 고정 금액이면 monthly_limit(원), 소비 가능 총액의 퍼센트면 percent(1~100) 중 하나만 보낸다(둘 다 생략하면 한도를 없앤다). 이전 고정 금액을 돌려준다. 이미 기록된 결제의 카테고리는 바뀌지 않고, 이후 알림부터 새 한도로 비교한다. 사용자가 금액을 분명히 말했을 때만 쓴다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
     )]
     async fn set_spend_limit(
@@ -867,20 +870,30 @@ impl CmsTools {
                 return Ok(fail("monthly_limit 은 1 이상의 원 단위 정수여야 합니다."));
             }
         }
-        let before = spend::set_limit(&self.state.db, category, args.monthly_limit)
+        if let Some(pct) = args.percent {
+            if args.monthly_limit.is_some() {
+                return Ok(fail("monthly_limit 과 percent 는 함께 보낼 수 없습니다. 하나만 고르세요."));
+            }
+            if !(1..=100).contains(&pct) {
+                return Ok(fail("percent 는 1~100 사이의 정수여야 합니다."));
+            }
+        }
+        let before = spend::set_limit(&self.state.db, category, args.monthly_limit, args.percent)
             .await
             .map_err(internal)?;
         if let Ok(user) = user_of(&parts) {
             let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
-            let summary = match args.monthly_limit {
-                Some(_) => format!("한도 설정: {category}"),
-                None => format!("한도 해제: {category}"),
+            let summary = match (args.percent, args.monthly_limit) {
+                (Some(_), _) => format!("퍼센트 예산 설정: {category}"),
+                (None, Some(_)) => format!("한도 설정: {category}"),
+                (None, None) => format!("한도 해제: {category}"),
             };
             spend::audit(&self.state.db, &format!("MCP {actor}"), "한도 변경", &summary).await;
         }
         Ok(ok_json(serde_json::json!({
             "category": category,
             "monthly_limit": args.monthly_limit,
+            "percent": args.percent,
             "previous_limit": before,
         })))
     }
@@ -909,7 +922,7 @@ impl CmsTools {
             let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
             spend::audit(&self.state.db, &format!("MCP {actor}"), "분류 규칙", &format!("{keyword} → {category}")).await;
         }
-        let has_limit = spend::month_limit(&self.state.db, category).await.map_err(internal)?.is_some();
+        let has_limit = spend::limit_spec(&self.state.db, category).await.map_err(internal)?.is_some();
         Ok(ok_json(serde_json::json!({
             "keyword": keyword,
             "category": category,
