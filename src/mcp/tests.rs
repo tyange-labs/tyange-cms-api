@@ -1182,3 +1182,58 @@ async fn api_key_tool_rejects_bad_names_and_cannot_pick_a_role() {
         .unwrap();
     assert_eq!(admins, 0);
 }
+
+#[tokio::test]
+async fn spend_limit_and_rule_tools_change_future_alerts() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+
+    // 시드 v2: 새 카테고리와 규칙이 들어 있다. 씨유는 편의점.
+    let (_, text) = h.call(&access, "record_spend", json!({ "merchant": "씨유영등포중앙점", "amount": 3000 })).await;
+    let first: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(first["category"], "편의점", "{text}");
+
+    // 새 규칙: 이 가맹점은 쇼핑.
+    let (is_error, text) = h
+        .call(&access, "add_spend_rule", json!({ "keyword": "씨유영등포", "category": "쇼핑" }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["previous_category"], Value::Null);
+    let (_, text) = h
+        .call(&access, "record_spend", json!({ "merchant": "씨유영등포중앙점", "amount": 4000 }))
+        .await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["category"], "쇼핑", "더 긴 키워드가 이긴다");
+
+    // 한도 변경: 이전 값을 돌려주고 다음 결제부터 새 한도로 비교한다.
+    let (is_error, text) = h
+        .call(&access, "set_spend_limit", json!({ "category": "쇼핑", "monthly_limit": 5000 }))
+        .await;
+    assert!(!is_error, "{text}");
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["previous_limit"], 100_000);
+    let (_, text) = h
+        .call(&access, "record_spend", json!({ "merchant": "씨유영등포중앙점", "amount": 2000 }))
+        .await;
+    let over: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(over["month_total"], 6000);
+    assert_eq!(over["level"], "over");
+
+    // 한도 없애기.
+    let (_, text) = h.call(&access, "set_spend_limit", json!({ "category": "쇼핑" })).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["monthly_limit"], Value::Null);
+    let remaining: i64 = query_scalar("SELECT COUNT(*) FROM spend_limit WHERE category = '쇼핑'")
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+
+    // 잘못된 입력.
+    for args in [
+        json!({ "category": "쇼핑", "monthly_limit": 0 }),
+        json!({ "category": "  ", "monthly_limit": 1000 }),
+    ] {
+        let (is_error, _) = h.call(&access, "set_spend_limit", args).await;
+        assert!(is_error);
+    }
+    let (is_error, _) = h.call(&access, "add_spend_rule", json!({ "keyword": "", "category": "쇼핑" })).await;
+    assert!(is_error);
+}
