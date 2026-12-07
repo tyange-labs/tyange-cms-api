@@ -539,3 +539,66 @@ async fn plan_validation_rejects_bad_input_without_saving() {
     let stored: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
     assert_eq!(stored, 0, "검증에 실패한 계획은 저장되지 않는다");
 }
+
+fn small_plan() -> Value {
+    json!({ "cycle_start_day": 10, "allowance_target": 100, "kept": 200, "holding": 50, "items": [] })
+}
+
+#[tokio::test]
+async fn a_dashboard_key_reads_and_edits_the_plan_but_nothing_else() {
+    let h = harness(None).await;
+    let key = h.create_key("dashboard").await;
+    let auth = format!("Bearer {key}");
+    for path in ["/spend?from=2026-12-01&to=2026-12-31", "/spend/limits", "/spend/plan", "/spend/summary", "/spend/audit"] {
+        h.cli.get(path).header("Authorization", &auth).send().await.assert_status_is_ok();
+    }
+    h.cli.put("/spend/plan").header("Authorization", &auth).body_json(&small_plan()).send().await.assert_status_is_ok();
+    // 결제 기록(POST /spend)은 spend·admin 키만 — 대시보드 키는 안 된다.
+    let r = h
+        .cli
+        .post("/spend")
+        .header("Authorization", &auth)
+        .body_json(&json!({ "amount": 1000, "merchant": "테스트" }))
+        .send()
+        .await;
+    r.assert_status(StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn plan_edits_are_logged_with_the_key_name() {
+    let h = harness(None).await;
+    let key = h.create_key("dashboard").await;
+    h.cli
+        .put("/spend/plan")
+        .header("Authorization", format!("Bearer {key}"))
+        .body_json(&small_plan())
+        .send()
+        .await
+        .assert_status_is_ok();
+    let (status, body) = h.admin_get("/spend/audit").await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = body["data"]["audit"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["action"], "계획 저장");
+    let actor = rows[0]["actor"].as_str().unwrap();
+    assert!(actor.starts_with("키:"), "키로 한 일은 키 이름으로 남는다: {actor}");
+    assert!(!rows[0]["summary"].as_str().unwrap().contains("200"), "금액 값은 기록에 싣지 않는다");
+}
+
+#[tokio::test]
+async fn audit_is_dashboard_only_and_rejected_plans_leave_no_trace() {
+    let h = harness(None).await;
+    let spend_key = h.create_key("spend").await;
+    h.cli.get("/spend/audit").send().await.assert_status(StatusCode::UNAUTHORIZED);
+    h.cli
+        .get("/spend/audit")
+        .header("Authorization", format!("Bearer {spend_key}"))
+        .send()
+        .await
+        .assert_status(StatusCode::FORBIDDEN);
+    let admin = format!("Bearer {}", jwt("admin1", "admin"));
+    let bad = json!({ "cycle_start_day": 99, "allowance_target": 1, "kept": 1, "holding": 1, "items": [] });
+    h.cli.put("/spend/plan").header("Authorization", &admin).body_json(&bad).send().await.assert_status(StatusCode::BAD_REQUEST);
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_audit").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 0, "거부된 편집은 기록하지 않는다");
+}

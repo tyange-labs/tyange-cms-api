@@ -29,6 +29,7 @@ fn authenticated_user_from_jwt(req: &Request) -> Result<AuthenticatedUser, Error
         Ok(AuthenticatedUser {
             user_id: claims.claims.sub,
             role: claims.claims.role,
+            api_key_id: None,
         })
     } else {
         Err(Error::from_string(

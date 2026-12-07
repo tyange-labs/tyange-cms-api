@@ -93,7 +93,7 @@ impl ApiKeyVerifier {
         .execute(&self.pool)
         .await;
 
-        Some(AuthenticatedUser { user_id, role })
+        Some(AuthenticatedUser { user_id, role, api_key_id: Some(id) })
     }
 }
 
@@ -102,8 +102,8 @@ impl ApiKeyVerifier {
 /// 사용자당 살아 있는(폐기하지 않은) 키 상한.
 pub const MAX_ACTIVE_API_KEYS: i64 = 20;
 pub const MAX_API_KEY_NAME_CHARS: usize = 50;
-/// 키에 줄 수 있는 역할. `admin`=관리 API까지, `user`=글·이미지 쓰기만, `spend`=`POST /spend` 결제 기록만.
-pub const API_KEY_ROLES: [&str; 3] = ["admin", "user", "spend"];
+/// 키에 줄 수 있는 역할. `admin`=관리 API까지, `user`=글·이미지 쓰기만, `spend`=`POST /spend` 결제 기록만, `dashboard`=소비 대시보드 조회·돈 계획 편집만.
+pub const API_KEY_ROLES: [&str; 4] = ["admin", "user", "spend", "dashboard"];
 
 #[derive(Debug)]
 pub enum KeyError {

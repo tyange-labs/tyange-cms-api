@@ -338,6 +338,7 @@ async fn setup_user(
         Some("admin") => Ok(tyange_cms_api::auth::authorization::AuthenticatedUser {
             user_id,
             role: "admin".to_string(),
+            api_key_id: None,
         }),
         _ => Err(poem::Error::from_string(
             "관리자 계정의 등록 코드가 아닙니다.",

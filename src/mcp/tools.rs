@@ -690,6 +690,7 @@ impl CmsTools {
     )]
     async fn delete_spend(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(args): Parameters<DeleteSpendArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let Some(row) = spend::find(&self.state.db, args.spend_id).await.map_err(internal)? else {
@@ -702,6 +703,10 @@ impl CmsTools {
             )));
         }
         spend::delete(&self.state.db, row.spend_id).await.map_err(internal)?;
+        if let Ok(user) = user_of(&parts) {
+            let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+            spend::audit(&self.state.db, &format!("MCP {actor}"), "결제 삭제", &format!("{} (id {})", row.merchant, row.spend_id)).await;
+        }
         Ok(ok_json(serde_json::json!({
             "deleted": row.spend_id,
             "merchant": row.merchant,
@@ -732,6 +737,36 @@ impl CmsTools {
                 "created_at": k.created_at,
                 "note": "키 원문은 지금만 볼 수 있습니다. 단축어 헤더는 Authorization: Bearer <key>.",
             }))),
+            Err(err) => Ok(fail(key_error_text(err))),
+        }
+    }
+
+    #[tool(
+        description = "소비 대시보드(spend.tyange.com) 전용 API 키를 만든다. 대시보드의 결제·한도·돈 계획 조회와 계획 편집, 변경 기록 조회만 되고 글·이미지·관리 API·키 관리는 안 된다. 가족(예: 와이프)에게 줄 키는 이름에 사람을 적는다. 키 원문(key)은 이 응답에서 한 번만 볼 수 있으니 사용자에게 그대로 전하고 저장하라고 알린다 — 다시 조회할 수 없다. 사용자가 키를 만들라고 분명히 말했을 때만 쓴다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = false)
+    )]
+    async fn create_dashboard_key(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<CreateApiKeyArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let user = match user_of(&parts) {
+            Ok(user) => user,
+            Err(result) => return Ok(result),
+        };
+        match api_key::create_key(&self.state.db, &user.user_id, &args.name, "dashboard").await {
+            Ok(k) => {
+                let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+                spend::audit(&self.state.db, &format!("MCP {actor}"), "대시보드 키 발급", &format!("이름: {}", k.name)).await;
+                Ok(ok_json(serde_json::json!({
+                    "api_key_id": k.api_key_id,
+                    "name": k.name,
+                    "role": k.role,
+                    "key": k.plaintext,
+                    "created_at": k.created_at,
+                    "note": "키 원문은 지금만 볼 수 있습니다. spend.tyange.com 로그인 화면에 그대로 붙여넣으세요.",
+                })))
+            }
             Err(err) => Ok(fail(key_error_text(err))),
         }
     }
@@ -820,6 +855,7 @@ impl CmsTools {
     )]
     async fn set_spend_limit(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(args): Parameters<SetSpendLimitArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let category = args.category.trim();
@@ -834,6 +870,14 @@ impl CmsTools {
         let before = spend::set_limit(&self.state.db, category, args.monthly_limit)
             .await
             .map_err(internal)?;
+        if let Ok(user) = user_of(&parts) {
+            let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+            let summary = match args.monthly_limit {
+                Some(_) => format!("한도 설정: {category}"),
+                None => format!("한도 해제: {category}"),
+            };
+            spend::audit(&self.state.db, &format!("MCP {actor}"), "한도 변경", &summary).await;
+        }
         Ok(ok_json(serde_json::json!({
             "category": category,
             "monthly_limit": args.monthly_limit,
@@ -847,6 +891,7 @@ impl CmsTools {
     )]
     async fn add_spend_rule(
         &self,
+        Extension(parts): Extension<Parts>,
         Parameters(args): Parameters<AddSpendRuleArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let keyword = args.keyword.trim();
@@ -860,6 +905,10 @@ impl CmsTools {
         let before = spend::upsert_rule(&self.state.db, keyword, category)
             .await
             .map_err(internal)?;
+        if let Ok(user) = user_of(&parts) {
+            let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+            spend::audit(&self.state.db, &format!("MCP {actor}"), "분류 규칙", &format!("{keyword} → {category}")).await;
+        }
         let has_limit = spend::month_limit(&self.state.db, category).await.map_err(internal)?.is_some();
         Ok(ok_json(serde_json::json!({
             "keyword": keyword,
