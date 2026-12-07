@@ -131,6 +131,12 @@ pub struct Plan {
     pub holding: i64,
     pub items: Vec<PlanItem>,
     pub next_kept_note: Option<String>,
+    /// 대시보드가 보여 줄 기간의 첫날(`YYYY-MM-DD`, 포함). `period_end`와 함께 넣거나 함께 비운다.
+    #[serde(default)]
+    pub period_start: Option<String>,
+    /// 기간의 마지막 날(`YYYY-MM-DD`, 포함). 시작보다 빠르면 안 되고 기간은 400일 이하.
+    #[serde(default)]
+    pub period_end: Option<String>,
 }
 
 #[derive(Debug, Object)]
@@ -143,6 +149,16 @@ const MAX_LIST_LIMIT: i64 = 1000;
 const DEFAULT_LIST_LIMIT: i64 = 200;
 const MAX_PLAN_ITEMS: usize = 100;
 const MAX_MONEY: i64 = 1_000_000_000;
+const MAX_PERIOD_DAYS: i64 = 400;
+
+/// `kst_day_start_utc`가 돌려주는 저장 형식(`YYYY-MM-DD HH:MM:SS`) 두 개 사이의 일수.
+fn days_between_utc(from: &str, to: &str) -> i64 {
+    let parse = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok();
+    match (parse(from), parse(to)) {
+        (Some(a), Some(b)) => (b - a).num_days(),
+        _ => i64::MAX,
+    }
+}
 
 fn valid_date(s: &str) -> bool {
     spend::kst_day_start_utc(s).is_some() && s.len() == 10
@@ -175,6 +191,24 @@ fn validate_plan(plan: &Plan) -> Result<(), String> {
         if !matches!(item.kind.as_str(), "expense" | "income" | "info") {
             return Err(format!("items[{i}].kind 는 expense, income, info 중 하나여야 합니다."));
         }
+    }
+    match (plan.period_start.as_deref(), plan.period_end.as_deref()) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let (Some(from), Some(to)) = (spend::kst_day_start_utc(a), spend::kst_day_start_utc(b)) else {
+                return Err("period_start·period_end 는 YYYY-MM-DD 여야 합니다.".into());
+            };
+            if !valid_date(a) || !valid_date(b) {
+                return Err("period_start·period_end 는 YYYY-MM-DD 여야 합니다.".into());
+            }
+            if from > to {
+                return Err("period_end 는 period_start 보다 빠를 수 없습니다.".into());
+            }
+            if days_between_utc(&from, &to) > MAX_PERIOD_DAYS {
+                return Err(format!("기간은 {MAX_PERIOD_DAYS}일 이하여야 합니다."));
+            }
+        }
+        _ => return Err("period_start 와 period_end 는 함께 넣거나 함께 비워야 합니다.".into()),
     }
     if plan.next_kept_note.as_deref().is_some_and(|n| n.chars().count() > 200) {
         return Err("next_kept_note 는 200자 이하여야 합니다.".into());
