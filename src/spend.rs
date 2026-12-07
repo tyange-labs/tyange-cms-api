@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use poem::Result;
 use sqlx::{query, query_as, query_scalar, SqlitePool};
 
@@ -717,6 +717,55 @@ pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec
     Ok((rows, week_total(pool, now).await?))
 }
 
+// ───────────────────────── 대시보드용 조회·계획 ─────────────────────────
+
+/// `YYYY-MM-DD`(한국 날짜)의 00:00 KST를 저장 형식(UTC 문자열)으로. 형식이 틀리면 `None`.
+pub fn kst_day_start_utc(date: &str) -> Option<String> {
+    let day = NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+    Some(utc_text(kst_midnight_utc(day)))
+}
+
+/// 저장 형식(UTC)을 `2026-12-07T15:43:00+09:00`(KST 오프셋 ISO)로.
+pub fn kst_iso(stored: &str) -> String {
+    NaiveDateTime::parse_from_str(stored, "%Y-%m-%d %H:%M:%S")
+        .map(|n| Utc.from_utc_datetime(&n).with_timezone(&kst()).format("%Y-%m-%dT%H:%M:%S+09:00").to_string())
+        .unwrap_or_else(|_| stored.to_string())
+}
+
+/// `[from, to)`(한국 날짜) 안의 결제를 최신순으로. 상한은 호출하는 쪽이 정한다.
+pub async fn list_range(pool: &SqlitePool, from_utc: &str, to_utc: &str, limit: i64) -> sqlx::Result<Vec<SpendRow>> {
+    sqlx::query_as(
+        "SELECT spend_id, spent_at, merchant, amount, card, category FROM spend_log
+         WHERE spent_at >= ? AND spent_at < ? ORDER BY spent_at DESC, spend_id DESC LIMIT ?",
+    )
+    .bind(from_utc)
+    .bind(to_utc)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+}
+
+/// 카테고리 월 한도 전부(등록 순서).
+pub async fn all_limits(pool: &SqlitePool) -> sqlx::Result<Vec<(String, i64)>> {
+    query_as("SELECT category, monthly_limit FROM spend_limit ORDER BY rowid").fetch_all(pool).await
+}
+
+const PLAN_KEY: &str = "plan";
+
+/// 대시보드가 쓰는 돈 계획(JSON 문자열). 금액은 코드가 아니라 DB(`spend_meta`)에만 둔다.
+pub async fn plan_json(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
+    query_scalar("SELECT value FROM spend_meta WHERE key = ?").bind(PLAN_KEY).fetch_optional(pool).await
+}
+
+pub async fn set_plan_json(pool: &SqlitePool, json: &str) -> sqlx::Result<()> {
+    query("INSERT INTO spend_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .bind(PLAN_KEY)
+        .bind(json)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 // ───────────────────────── 한도·규칙 편집 ─────────────────────────
 
 pub const CATEGORY_MAX_CHARS: usize = 20;
@@ -974,5 +1023,17 @@ mod tests {
         }
         // 코레일유통 자판기는 교통이 아니다(키워드 `코레일`을 일부러 뺐다).
         assert_eq!(classify("코레일유통자판기", &r), DEFAULT_CATEGORY);
+    }
+
+    #[test]
+    fn converts_between_kst_dates_and_stored_utc() {
+        // 00:00 KST = 전날 15:00 UTC
+        assert_eq!(kst_day_start_utc("2026-12-10").as_deref(), Some("2026-12-09 15:00:00"));
+        assert_eq!(kst_day_start_utc("2027-01-01").as_deref(), Some("2026-12-31 15:00:00"));
+        assert_eq!(kst_day_start_utc("12/10"), None);
+        assert_eq!(kst_day_start_utc("2026-13-40"), None);
+        assert_eq!(kst_iso("2026-12-07 06:43:00"), "2026-12-07T15:43:00+09:00");
+        assert_eq!(kst_iso("2026-12-09 15:30:00"), "2026-12-10T00:30:00+09:00");
+        assert_eq!(kst_iso("깨진 값"), "깨진 값");
     }
 }
