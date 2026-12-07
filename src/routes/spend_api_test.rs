@@ -705,3 +705,31 @@ async fn balance_at_round_trips_and_bad_values_are_rejected() {
     let (_, got) = h.admin_get("/spend/plan").await;
     assert!(got["data"]["plan"]["balance_at"].is_null());
 }
+
+#[tokio::test]
+async fn the_alert_carries_the_remaining_money_when_a_plan_exists() {
+    let (base, sent) = fake_telegram(true).await;
+    let h = harness(Some(Telegram::new("SECRET".into(), "42".into(), base))).await;
+    let key = h.create_key("spend").await;
+
+    // 계획이 없으면 남은 돈 줄이 없다.
+    let (_, body) = h.spend(&key, json!({ "merchant": "GS25 강남점", "amount": 5000 })).await;
+    assert!(!body["data"]["message"].as_str().unwrap().contains("남은 돈"));
+
+    // 지금 시각으로 센 30만 원, 일정 없음. 기간은 오늘을 포함하는 넓은 범위.
+    let now_kst = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
+    let mut plan = small_plan();
+    plan["kept"] = json!(300_000);
+    plan["period_start"] = json!((now_kst - chrono::Duration::days(2)).format("%Y-%m-%d").to_string());
+    plan["period_end"] = json!((now_kst + chrono::Duration::days(20)).format("%Y-%m-%d").to_string());
+    plan["balance_at"] = json!((now_kst - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
+
+    let (_, body) = h.spend(&key, json!({ "merchant": "GS25 역삼", "amount": 7000 })).await;
+    let message = body["data"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("남은 돈 288,000원 · 안전하게 쓸 수 있는 돈 288,000원"),
+        "센 시각(10분 전) 이후의 결제 5,000+7,000이 빠진다: {message}"
+    );
+    assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("남은 돈 288,000원"), "텔레그램으로도 같은 문구가 나간다");
+}
