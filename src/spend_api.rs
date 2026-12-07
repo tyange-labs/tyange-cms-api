@@ -26,8 +26,8 @@ pub struct SpendApi {
 
 #[derive(Debug, serde::Deserialize, Object)]
 pub struct SpendRequest {
-    /// 가맹점명.
-    pub merchant: String,
+    /// 가맹점명. 비우거나 생략하면 `가맹점 미확인`으로 기록한다(애플페이가 가맹점명을 주지 않는 경우).
+    pub merchant: Option<String>,
     /// 금액. 숫자 또는 "5,000원" 같은 문자열 — 숫자만 읽는다.
     pub amount: Any<serde_json::Value>,
     /// 카드 이름(선택).
@@ -113,10 +113,15 @@ impl SpendApi {
         ensure_spend_writer(&guard.0)?;
         let payload = payload.0;
 
-        let merchant = payload.merchant.trim().to_string();
-        if merchant.is_empty() || merchant.chars().count() > MERCHANT_MAX_CHARS {
-            return Err(bad_request("merchant는 1~200자여야 합니다."));
+        let merchant = payload.merchant.unwrap_or_default().trim().to_string();
+        if merchant.chars().count() > MERCHANT_MAX_CHARS {
+            return Err(bad_request("merchant는 200자 이하여야 합니다."));
         }
+        let merchant = if merchant.is_empty() {
+            spend::UNKNOWN_MERCHANT.to_string()
+        } else {
+            merchant
+        };
         let card = payload.card.unwrap_or_default().trim().to_string();
         if card.chars().count() > CARD_MAX_CHARS {
             return Err(bad_request("card는 100자 이하여야 합니다."));

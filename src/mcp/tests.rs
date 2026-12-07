@@ -1237,3 +1237,54 @@ async fn spend_limit_and_rule_tools_change_future_alerts() {
     let (is_error, _) = h.call(&access, "add_spend_rule", json!({ "keyword": "", "category": "쇼핑" })).await;
     assert!(is_error);
 }
+
+#[tokio::test]
+async fn record_spends_batches_a_screenshot_of_notifications() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+
+    // 캡처에 알림 4개: 정상 2건, 같은 가맹점·금액 중복 1건, 잘못된 금액 1건.
+    let (is_error, text) = h
+        .call(
+            &access,
+            "record_spends",
+            json!({ "items": [
+                { "merchant": "GS25 구로지타워", "amount": 3300, "card": "카카오 체크", "spent_at": "2026-12-06 08:12" },
+                { "merchant": "우지커피", "amount": 4800, "card": "카카오 체크", "spent_at": "2026-12-06 12:40" },
+                { "merchant": "우지커피", "amount": 4800, "card": "카카오 체크", "spent_at": "2026-12-06 12:41" },
+                { "merchant": "이상한 가게", "amount": 0 },
+            ]}),
+        )
+        .await;
+    assert!(!is_error, "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["recorded"], 2);
+    assert_eq!(out["duplicates"], 1);
+    assert_eq!(out["failed"], 1);
+    let results = out["results"].as_array().unwrap();
+    assert_eq!(results[0]["category"], "편의점");
+    assert_eq!(results[1]["category"], "커피");
+    assert_eq!(results[2]["recorded"], false);
+    assert_eq!(results[2]["existing"]["merchant"], "우지커피");
+    assert!(results[3]["error"].as_str().unwrap().contains("amount"));
+    assert_eq!(results[3]["index"], 3);
+    let count: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(count, 2, "중복·오류 항목은 저장되지 않는다");
+
+    // 진짜 또 쓴 거라면 force 로 다시 넣을 수 있다.
+    let (_, text) = h
+        .call(
+            &access,
+            "record_spends",
+            json!({ "items": [{ "merchant": "우지커피", "amount": 4800, "spent_at": "2026-12-06 12:41", "force": true }] }),
+        )
+        .await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["recorded"], 1);
+
+    // 개수 제한.
+    let (is_error, _) = h.call(&access, "record_spends", json!({ "items": [] })).await;
+    assert!(is_error);
+    let many: Vec<Value> = (0..21).map(|i| json!({ "merchant": format!("가게{i}"), "amount": 1000 })).collect();
+    let (is_error, _) = h.call(&access, "record_spends", json!({ "items": many })).await;
+    assert!(is_error);
+}
