@@ -140,6 +140,10 @@ pub struct Plan {
     /// 기간의 마지막 날(`YYYY-MM-DD`, 포함). 시작보다 빠르면 안 되고 기간은 400일 이하.
     #[serde(default)]
     pub period_end: Option<String>,
+    /// `kept`를 센 시각(RFC 3339, 예: `2026-12-07T20:45:00+09:00`). 있으면 `kept`는 그 시각의 잔액이고
+    /// 화면은 그 이후의 결제·일정만 반영한다. 없으면 `kept`는 기간 시작 때 가진 돈이다.
+    #[serde(default)]
+    pub balance_at: Option<String>,
 }
 
 #[derive(Debug, Object)]
@@ -215,6 +219,11 @@ fn validate_plan(plan: &Plan) -> Result<(), String> {
             }
         }
         _ => return Err("period_start 와 period_end 는 함께 넣거나 함께 비워야 합니다.".into()),
+    }
+    if let Some(at) = plan.balance_at.as_deref() {
+        if chrono::DateTime::parse_from_rfc3339(at).is_err() {
+            return Err("balance_at 는 2026-12-07T20:45:00+09:00 같은 시각이어야 합니다.".into());
+        }
     }
     if plan.next_kept_note.as_deref().is_some_and(|n| n.chars().count() > 200) {
         return Err("next_kept_note 는 200자 이하여야 합니다.".into());
