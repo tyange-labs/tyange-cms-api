@@ -998,9 +998,27 @@ pub struct ApiKeyListResponse {
     pub keys: Vec<ApiKeyItem>,
 }
 
-/// 사용자당 살아 있는(폐기하지 않은) 키 상한.
-const MAX_ACTIVE_API_KEYS: i64 = 20;
-const MAX_API_KEY_NAME_CHARS: usize = 50;
+fn key_error(err: tyange_cms_api::auth::api_key::KeyError) -> poem::Error {
+    use tyange_cms_api::auth::api_key::{KeyError, MAX_ACTIVE_API_KEYS, MAX_API_KEY_NAME_CHARS};
+    match err {
+        KeyError::BadName => poem::Error::from_string(
+            format!("이름은 1~{MAX_API_KEY_NAME_CHARS}자여야 합니다."),
+            StatusCode::BAD_REQUEST,
+        ),
+        KeyError::BadRole => poem::Error::from_string(
+            "role은 admin, user, spend 중 하나여야 합니다.",
+            StatusCode::BAD_REQUEST,
+        ),
+        KeyError::LimitReached => poem::Error::from_string(
+            format!("키는 최대 {MAX_ACTIVE_API_KEYS}개까지 만들 수 있습니다. 안 쓰는 키를 폐기하세요."),
+            StatusCode::CONFLICT,
+        ),
+        KeyError::Db(e) => poem::Error::from_string(
+            format!("키 처리 실패: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
 
 pub struct ApiKeysApi {
     pub state: Arc<AppState>,
@@ -1019,61 +1037,23 @@ impl ApiKeysApi {
         ensure_admin(&guard.0)?;
         let payload = payload.0;
 
-        let name = payload.name.trim().to_string();
-        if name.is_empty() || name.chars().count() > MAX_API_KEY_NAME_CHARS {
-            return Err(poem::Error::from_string(
-                format!("이름은 1~{MAX_API_KEY_NAME_CHARS}자여야 합니다."),
-                StatusCode::BAD_REQUEST,
-            ));
-        }
-        if !matches!(payload.role.as_str(), "admin" | "user" | "spend") {
-            return Err(poem::Error::from_string(
-                "role은 admin, user, spend 중 하나여야 합니다.",
-                StatusCode::BAD_REQUEST,
-            ));
-        }
-
-        let active: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM api_keys WHERE user_id = ? AND revoked_at IS NULL",
+        let created = tyange_cms_api::auth::api_key::create_key(
+            &self.state.db,
+            &guard.0.user_id,
+            &payload.name,
+            &payload.role,
         )
-        .bind(&guard.0.user_id)
-        .fetch_one(&self.state.db)
         .await
-        .map_err(|e| {
-            poem::Error::from_string(format!("키 조회 실패: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
-        if active >= MAX_ACTIVE_API_KEYS {
-            return Err(poem::Error::from_string(
-                format!("키는 최대 {MAX_ACTIVE_API_KEYS}개까지 만들 수 있습니다. 안 쓰는 키를 폐기하세요."),
-                StatusCode::CONFLICT,
-            ));
-        }
-
-        let key = tyange_cms_api::auth::api_key::generate();
-        let row: (i64, String) = sqlx::query_as(
-            "INSERT INTO api_keys (user_id, name, key_lookup, key_hash, user_role)
-             VALUES (?, ?, ?, ?, ?)
-             RETURNING api_key_id, COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', created_at), '')",
-        )
-        .bind(&guard.0.user_id)
-        .bind(&name)
-        .bind(&key.lookup)
-        .bind(&key.hash)
-        .bind(&payload.role)
-        .fetch_one(&self.state.db)
-        .await
-        .map_err(|e| {
-            poem::Error::from_string(format!("키 저장 실패: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
+        .map_err(key_error)?;
 
         Ok(Json(ApiResponse {
             status: true,
             data: Some(CreatedApiKey {
-                api_key_id: row.0,
-                name,
-                role: payload.role,
-                key: key.plaintext,
-                created_at: row.1,
+                api_key_id: created.api_key_id,
+                name: created.name,
+                role: created.role,
+                key: created.plaintext,
+                created_at: created.created_at,
             }),
             message: Some(String::from("키 원문은 지금만 볼 수 있습니다. 안전한 곳에 저장하세요.")),
         }))
@@ -1087,30 +1067,18 @@ impl ApiKeysApi {
     ) -> poem::Result<Json<ApiResponse<ApiKeyListResponse>>> {
         ensure_admin(&guard.0)?;
 
-        let rows = query(
-            "SELECT api_key_id, name, user_role, key_lookup,
-                    COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', created_at), '') AS created_at,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', last_used_at) AS last_used_at,
-                    strftime('%Y-%m-%dT%H:%M:%SZ', revoked_at) AS revoked_at
-             FROM api_keys WHERE user_id = ? ORDER BY api_key_id DESC",
-        )
-        .bind(&guard.0.user_id)
-        .fetch_all(&self.state.db)
-        .await
-        .map_err(|e| {
-            poem::Error::from_string(format!("키 조회 실패: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
-
-        let keys = rows
-            .iter()
-            .map(|row| ApiKeyItem {
-                api_key_id: row.get("api_key_id"),
-                name: row.get("name"),
-                role: row.get("user_role"),
-                key_prefix: format!("{}{}", tyange_cms_api::auth::api_key::KEY_PREFIX, row.get::<String, _>("key_lookup")),
-                created_at: row.get("created_at"),
-                last_used_at: row.get("last_used_at"),
-                revoked_at: row.get("revoked_at"),
+        let keys = tyange_cms_api::auth::api_key::list_keys(&self.state.db, &guard.0.user_id)
+            .await
+            .map_err(key_error)?
+            .into_iter()
+            .map(|k| ApiKeyItem {
+                api_key_id: k.api_key_id,
+                name: k.name,
+                role: k.role,
+                key_prefix: k.key_prefix,
+                created_at: k.created_at,
+                last_used_at: k.last_used_at,
+                revoked_at: k.revoked_at,
             })
             .collect();
 
@@ -1130,18 +1098,10 @@ impl ApiKeysApi {
     ) -> poem::Result<Json<ApiResponse<ApiKeyRevoked>>> {
         ensure_admin(&guard.0)?;
 
-        let updated = query(
-            "UPDATE api_keys SET revoked_at = CURRENT_TIMESTAMP
-             WHERE api_key_id = ? AND user_id = ? AND revoked_at IS NULL",
-        )
-        .bind(api_key_id)
-        .bind(&guard.0.user_id)
-        .execute(&self.state.db)
-        .await
-        .map_err(|e| {
-            poem::Error::from_string(format!("키 폐기 실패: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-        })?;
-        if updated.rows_affected() == 0 {
+        let revoked = tyange_cms_api::auth::api_key::revoke_key(&self.state.db, &guard.0.user_id, api_key_id)
+            .await
+            .map_err(key_error)?;
+        if !revoked {
             return Err(poem::Error::from_string(
                 "폐기할 키를 찾을 수 없습니다.",
                 StatusCode::NOT_FOUND,
