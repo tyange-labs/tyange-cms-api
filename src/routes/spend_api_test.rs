@@ -18,7 +18,7 @@ use crate::{
     db::init_db,
     models::AppState,
     openapi::{ApiKeysApi, PostsApi},
-    spend::Telegram,
+    spend::{self, Telegram},
     spend_api::SpendApi,
 };
 
@@ -732,4 +732,55 @@ async fn the_alert_carries_the_remaining_money_when_a_plan_exists() {
         "센 시각(10분 전) 이후의 결제 5,000+7,000이 빠진다: {message}"
     );
     assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("남은 돈 288,000원"), "텔레그램으로도 같은 문구가 나간다");
+}
+
+#[tokio::test]
+async fn a_percent_budget_follows_the_spendable_total_of_the_plan_period() {
+    let (base, _sent) = fake_telegram(true).await;
+    let h = harness(Some(Telegram::new("SECRET".into(), "42".into(), base))).await;
+    let key = h.create_key("spend").await;
+
+    // 편의점을 소비 가능 총액의 10%로. 돈 계획이 없으면 기준 금액을 몰라 한도 없음처럼 동작한다.
+    spend::set_limit(&h.pool, "편의점", None, Some(10)).await.unwrap();
+    let (_, body) = h.spend(&key, json!({ "merchant": "GS25 강남점", "amount": 5000 })).await;
+    assert!(body["data"]["month_limit"].is_null());
+    assert!(body["data"]["message"].as_str().unwrap().contains("(한도 없음)"));
+
+    // 지금 시각으로 센 100만 원(앞의 5,000원은 센 시각 이후에 쓴 것이 아니라 이전: 10분 전에 센 것으로 둔다).
+    let now_kst = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
+    let mut plan = small_plan();
+    plan["kept"] = json!(1_000_000);
+    plan["period_start"] = json!((now_kst - chrono::Duration::days(2)).format("%Y-%m-%d").to_string());
+    plan["period_end"] = json!((now_kst + chrono::Duration::days(20)).format("%Y-%m-%d").to_string());
+    plan["balance_at"] = json!((now_kst + chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
+
+    // 총액 = 기간 내 이미 쓴 돈(5,000 + 7,000) + 안전하게 쓸 수 있는 돈(100만, 센 시각 이후 결제 없음 처리) …
+    let (_, body) = h.spend(&key, json!({ "merchant": "GS25 역삼", "amount": 7000 })).await;
+    let data = &body["data"];
+    // 센 시각이 1분 뒤라 두 결제 모두 센 시각 이전 → 안전한 돈 100만. 총액 = 12,000 + 1,000,000.
+    assert_eq!(data["month_limit"], 101_200, "10% of 1,012,000");
+    assert_eq!(data["month_total"], 12_000, "퍼센트 예산은 기간 합계로 비교한다");
+    assert!(data["message"].as_str().unwrap().contains("이번 기간 12,000원 / 101,200원"));
+
+    // 요약에도 퍼센트와 환산 한도가 보인다.
+    let (_, summary) = h.admin_get("/spend/summary").await;
+    let rows = summary["data"]["categories"].as_array().unwrap();
+    let conv = rows.iter().find(|r| r["category"] == "편의점").unwrap();
+    assert_eq!(conv["month_limit"], 101_200);
+}
+
+#[tokio::test]
+async fn set_limit_switches_between_fixed_percent_and_none() {
+    let h = harness(None).await;
+    spend::set_limit(&h.pool, "커피", Some(50_000), None).await.unwrap();
+    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), Some(spend::LimitSpec::Amount(50_000)));
+    spend::set_limit(&h.pool, "커피", None, Some(15)).await.unwrap();
+    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), Some(spend::LimitSpec::Percent(15)));
+    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), None, "퍼센트 예산은 고정 금액 한도가 아니다");
+    spend::set_limit(&h.pool, "커피", Some(30_000), None).await.unwrap();
+    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), Some(spend::LimitSpec::Amount(30_000)));
+    spend::set_limit(&h.pool, "커피", None, None).await.unwrap();
+    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), None);
+    assert_eq!(spend::percent_limit(1_012_000, 10), 101_200);
 }
