@@ -212,13 +212,27 @@ pub struct SectionItem {
     pub visible: bool,
 }
 
+/// 옛 화면용(섹션 목록). 새 화면은 `GET /spend/permissions`를 쓴다.
 #[derive(Debug, Object)]
 pub struct SectionList {
-    /// 이 키의 역할(`admin`·`dashboard`·`partner`)
     pub role: String,
     pub sections: Vec<SectionItem>,
-    /// 돈 계획을 저장할 수 있는지(파트너는 불가)
     pub can_edit_plan: bool,
+}
+
+#[derive(Debug, Object)]
+pub struct PermissionItem {
+    /// `자원:동작` (예: `calendar:read`)
+    pub id: String,
+    pub label: String,
+    pub granted: bool,
+}
+
+#[derive(Debug, Object)]
+pub struct PermissionList {
+    /// 이 키의 역할(`admin`·`dashboard`·`partner`)
+    pub role: String,
+    pub permissions: Vec<PermissionItem>,
 }
 
 #[derive(Debug, Object)]
@@ -357,12 +371,12 @@ fn amount_text(value: &serde_json::Value) -> Option<String> {
 }
 
 impl SpendApi {
-    /// 관리자·`dashboard` 키는 항상 통과. `partner` 키는 `any_of` 중 하나라도 켜져 있어야 통과. 그 밖의 역할은 403.
+    /// 관리자·`dashboard` 키는 항상 통과. `partner` 키는 `any_of` 권한 중 하나라도 부여돼 있어야 통과. 그 밖의 역할은 403.
     async fn require(&self, user: &AuthenticatedUser, any_of: &[&str]) -> poem::Result<()> {
         match user.role.as_str() {
             "admin" | "dashboard" => Ok(()),
             "partner" => {
-                let on = spend::partner_sections(&self.state.db).await.map_err(db_error)?;
+                let on = spend::partner_permissions(&self.state.db).await.map_err(db_error)?;
                 if on.iter().any(|(id, _, v)| *v && any_of.contains(id)) {
                     Ok(())
                 } else {
@@ -373,8 +387,17 @@ impl SpendApi {
         }
     }
 
+    /// 이 키가 권한 하나를 가졌는가(관리자·`dashboard`는 항상 참).
+    async fn has(&self, user: &AuthenticatedUser, perm: &str) -> poem::Result<bool> {
+        Ok(match user.role.as_str() {
+            "admin" | "dashboard" => true,
+            "partner" => spend::partner_permissions(&self.state.db).await.map_err(db_error)?.iter().any(|(id, _, v)| *v && *id == perm),
+            _ => false,
+        })
+    }
+
     async fn set_check(&self, user: &AuthenticatedUser, key: &str, approve: bool) -> poem::Result<Json<ApiResponse<serde_json::Value>>> {
-        self.require(user, &["checklist"]).await?;
+        self.require(user, &["checklist:approve"]).await?;
         let approvers = spend::approvers(&self.state.db).await.map_err(db_error)?;
         let name = spend::key_name(&self.state.db, user.api_key_id).await;
         let Some(me) = name.as_ref().and_then(|n| approvers.iter().find(|a| &a.key == n)) else {
@@ -467,7 +490,8 @@ impl SpendApi {
         to: Query<String>,
         limit: Query<Option<i64>>,
     ) -> poem::Result<Json<ApiResponse<SpendList>>> {
-        self.require(&guard.0, &["kpi", "calendar", "analysis", "payments"]).await?;
+        self.require(&guard.0, &["kpi:read", "calendar:read", "analysis:read", "payments:read"]).await?;
+        let full = self.has(&guard.0, "payments:read").await?;
         let (Some(from_utc), Some(to_utc)) = (spend::kst_day_start_utc(&from.0), spend::kst_day_start_utc(&to.0)) else {
             return Err(bad_request("from·to 는 YYYY-MM-DD 여야 합니다."));
         };
@@ -481,9 +505,10 @@ impl SpendApi {
             .map(|r| SpendItem {
                 spend_id: r.spend_id,
                 spent_at: spend::kst_iso(&r.spent_at),
-                merchant: r.merchant,
+                // 결제 내역 권한이 없으면 가맹점·카드는 가린다(금액·시각·분류는 요약·캘린더·분석에 필요하다).
+                merchant: if full { r.merchant } else { String::new() },
                 amount: r.amount,
-                card: r.card,
+                card: if full { r.card } else { String::new() },
                 category: r.category,
             })
             .collect();
@@ -493,7 +518,7 @@ impl SpendApi {
     /// 카테고리 월 한도 전부. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/limits", method = "get")]
     async fn list_limits(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<LimitList>>> {
-        self.require(&guard.0, &["kpi", "analysis"]).await?;
+        self.require(&guard.0, &["kpi:read", "analysis:read"]).await?;
         let limits = spend::all_limits(&self.state.db)
             .await
             .map_err(db_error)?
@@ -506,19 +531,34 @@ impl SpendApi {
     /// 저장된 돈 계획. 아직 없으면 `plan: null`. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/plan", method = "get")]
     async fn get_plan(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<PlanBody>>> {
-        self.require(&guard.0, &["kpi", "calendar"]).await?;
+        self.require(&guard.0, &["kpi:read", "calendar:read", "plan:write"]).await?;
         spend::expire_target(&self.state.db, Utc::now()).await.map_err(db_error)?;
-        let plan = match spend::plan_json(&self.state.db).await.map_err(db_error)? {
+        let mut plan = match spend::plan_json(&self.state.db).await.map_err(db_error)? {
             Some(json) => serde_json::from_str::<Plan>(&json).ok(),
             None => None,
         };
+        // 파트너에게는 권한이 있는 만큼만: 입금 계좌는 체크리스트 화면에서만, 잔액·목표는 요약 카드 권한이 있을 때만.
+        if guard.0.role == "partner" {
+            if let Some(p) = plan.as_mut() {
+                for item in &mut p.items {
+                    item.pay_to = None;
+                }
+                if !self.has(&guard.0, "kpi:read").await? && !self.has(&guard.0, "plan:write").await? {
+                    p.kept = 0;
+                    p.holding = 0;
+                    p.allowance_target = 0;
+                    p.balance_at = None;
+                    p.next_kept_note = None;
+                }
+            }
+        }
         Ok(Json(ApiResponse { status: true, data: Some(PlanBody { plan }), message: None }))
     }
 
     /// 돈 계획을 통째로 저장한다(남기는 금액·보유금·일정). 관리자·대시보드 키 전용.
     #[oai(path = "/spend/plan", method = "put")]
     async fn put_plan(&self, guard: AuthGuard, body: Json<Plan>) -> poem::Result<Json<ApiResponse<PlanBody>>> {
-        ensure_dashboard(&guard.0)?;
+        self.require(&guard.0, &["plan:write"]).await?;
         let mut plan = body.0;
         validate_plan(&plan).map_err(|m| bad_request(&m))?;
         for item in &mut plan.items {
@@ -537,7 +577,7 @@ impl SpendApi {
     /// 최근 변경 기록(최신순, 기본 50·최대 200). 누가·언제·무엇을. 금액 같은 상세 값은 싣지 않는다.
     #[oai(path = "/spend/audit", method = "get")]
     async fn list_audit(&self, guard: AuthGuard, limit: Query<Option<i64>>) -> poem::Result<Json<ApiResponse<AuditList>>> {
-        self.require(&guard.0, &["history"]).await?;
+        self.require(&guard.0, &["history:read"]).await?;
         let limit = limit.0.unwrap_or(50).clamp(1, 200);
         let rows = spend::list_audit(&self.state.db, limit).await.map_err(db_error)?;
         let audit = rows
@@ -550,7 +590,7 @@ impl SpendApi {
     /// 출납 체크리스트: `from`~`to`(양 끝 포함, 실제 출금일 기준, 기본은 이번 달)의 회차와 승인 현황. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/checklist", method = "get")]
     async fn get_checklist(&self, guard: AuthGuard, from: Query<Option<String>>, to: Query<Option<String>>) -> poem::Result<Json<ApiResponse<Checklist>>> {
-        self.require(&guard.0, &["checklist"]).await?;
+        self.require(&guard.0, &["checklist:read"]).await?;
         let (from, to) = spend::checklist_range(Utc::now(), from.0.as_deref(), to.0.as_deref()).map_err(|m| bad_request(&m))?;
         let json = spend::plan_json(&self.state.db).await.map_err(db_error)?.unwrap_or_default();
         let occ = spend::checklist_occurrences(&json, from, to);
@@ -587,7 +627,20 @@ impl SpendApi {
         self.set_check(&guard.0, &body.0.key, false).await
     }
 
-    /// 이 키가 볼 수 있는 섹션. 화면이 메뉴·블록을 보이거나 숨기는 데 쓴다(로그인 확인에도 쓴다). 대시보드 계열 키 모두 호출할 수 있다.
+    /// 이 키가 가진 권한 전부(`자원:동작`). 화면이 메뉴·블록·버튼을 정하는 데 쓰고 로그인 확인에도 쓴다. 대시보드 계열 키 모두 호출할 수 있다.
+    #[oai(path = "/spend/permissions", method = "get")]
+    async fn get_permissions(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<PermissionList>>> {
+        let user = &guard.0;
+        if !matches!(user.role.as_str(), "admin" | "dashboard" | "partner") {
+            return Err(poem::Error::from_string("대시보드 권한이 없습니다.", StatusCode::FORBIDDEN));
+        }
+        let all = user.role != "partner";
+        let rows = spend::partner_permissions(&self.state.db).await.map_err(db_error)?;
+        let permissions = rows.into_iter().map(|(id, label, v)| PermissionItem { id: id.to_string(), label: label.to_string(), granted: all || v }).collect();
+        Ok(Json(ApiResponse { status: true, data: Some(PermissionList { role: user.role.clone(), permissions }), message: None }))
+    }
+
+    /// 옛 화면용 섹션 목록(= 권한에서 계산). 배포 순서 때문에 한동안 유지한다.
     #[oai(path = "/spend/sections", method = "get")]
     async fn get_sections(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<SectionList>>> {
         let user = &guard.0;
@@ -595,15 +648,19 @@ impl SpendApi {
             return Err(poem::Error::from_string("대시보드 권한이 없습니다.", StatusCode::FORBIDDEN));
         }
         let all = user.role != "partner";
-        let on = spend::partner_sections(&self.state.db).await.map_err(db_error)?;
-        let sections = on.into_iter().map(|(id, label, v)| SectionItem { id: id.to_string(), label: label.to_string(), visible: all || v }).collect();
-        Ok(Json(ApiResponse { status: true, data: Some(SectionList { role: user.role.clone(), sections, can_edit_plan: all }), message: None }))
+        let rows = spend::partner_permissions(&self.state.db).await.map_err(db_error)?;
+        let on = |p: &str| all || rows.iter().any(|(id, _, v)| *id == p && *v);
+        let sections = [("kpi", "kpi:read"), ("calendar", "calendar:read"), ("analysis", "analysis:read"), ("payments", "payments:read"), ("checklist", "checklist:read"), ("history", "history:read")]
+            .into_iter()
+            .map(|(id, perm)| SectionItem { id: id.to_string(), label: spend::permission_label(perm).unwrap_or(id).to_string(), visible: on(perm) })
+            .collect();
+        Ok(Json(ApiResponse { status: true, data: Some(SectionList { role: user.role.clone(), sections, can_edit_plan: on("plan:write") }), message: None }))
     }
 
     /// 이번 달(KST) 카테고리별 누적과 한도 대비 비율, 이번 주 전체 합계. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/summary", method = "get")]
     async fn spend_summary(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<SpendSummary>>> {
-        self.require(&guard.0, &["kpi", "analysis"]).await?;
+        self.require(&guard.0, &["kpi:read", "analysis:read"]).await?;
         let (rows, week_total) = spend::summary(&self.state.db, Utc::now()).await.map_err(db_error)?;
         let categories = rows
             .into_iter()

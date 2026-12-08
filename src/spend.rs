@@ -1606,38 +1606,59 @@ pub async fn set_approval(pool: &SqlitePool, check_key: &str, actor: &str, appro
 }
 
 
-// ───────────── 파트너에게 보이는 섹션 ─────────────
-// 관리자(admin)·`dashboard` 키는 전부 본다. `partner` 키는 관리자가 켠 섹션만 본다(화면은 숨기고, 서버도 그 섹션의 데이터 API를 막는다).
-// 켜짐 상태는 `spend_meta`의 `partner_sections`(JSON {"섹션 id": true/false})에 저장한다. 없는 섹션은 기본값을 쓴다 — 처음엔 체크리스트만 켜짐.
+// ───────────── 권한(자원:동작) ─────────────
+// 관리자(admin)·`dashboard` 키는 전부 가진다. `partner` 키는 관리자가 준 권한만 가진다. 권한 이름은 `자원:동작`이고
+// 서버가 엔드포인트마다 요구하며(`SpendApi::require`), 화면은 `GET /spend/permissions`로 받아 메뉴·블록·버튼에 쓴다.
+// 부여 상태는 `spend_meta`의 `partner_permissions`(JSON {"권한": true/false})에 둔다. 없는 권한은 기본값 — 처음엔 체크리스트 보기·승인만.
 
-/// (id, 이름, 기본 켜짐). id는 화면·MCP·API가 함께 쓰는 고정 값이다.
-pub const SECTIONS: [(&str, &str, bool); 6] = [
-    ("kpi", "대시보드 요약 카드(잔액·목표·지출)", false),
-    ("calendar", "소비 캘린더", false),
-    ("analysis", "분석(일별 지출·카테고리)", false),
-    ("payments", "결제 내역", false),
-    ("checklist", "출납 체크리스트", true),
-    ("history", "변경 기록(설정)", false),
+/// (권한, 이름, 기본 부여). 권한 문자열은 화면·MCP·API가 함께 쓰는 고정 값이다.
+pub const PERMISSIONS: [(&str, &str, bool); 8] = [
+    ("kpi:read", "대시보드 요약 카드(잔액·목표·지출)", false),
+    ("calendar:read", "소비 캘린더", false),
+    ("analysis:read", "분석(일별 지출·카테고리)", false),
+    ("payments:read", "결제 내역(가맹점·카드 포함)", false),
+    ("checklist:read", "출납 체크리스트 보기", true),
+    ("checklist:approve", "출납 승인", true),
+    ("history:read", "변경 기록", false),
+    ("plan:write", "돈 계획 저장", false),
 ];
 
-pub fn section_label(id: &str) -> Option<&'static str> {
-    SECTIONS.iter().find(|(i, _, _)| *i == id).map(|(_, l, _)| *l)
+/// 권한 이름을 바르게 맞춘다. `calendar`처럼 동작을 빼면 `:read`(단 `plan`은 `plan:write`).
+pub fn normalize_permission(id: &str) -> Option<&'static str> {
+    let id = id.trim();
+    let full = if id.contains(':') { id.to_string() } else if id == "plan" { "plan:write".to_string() } else { format!("{id}:read") };
+    PERMISSIONS.iter().find(|(i, _, _)| *i == full).map(|(i, _, _)| *i)
 }
 
-/// 파트너에게 켜진 섹션 id 목록(고정 순서).
-pub async fn partner_sections(pool: &SqlitePool) -> sqlx::Result<Vec<(&'static str, &'static str, bool)>> {
-    let json: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'partner_sections'").fetch_optional(pool).await?;
-    let saved: std::collections::HashMap<String, bool> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
-    Ok(SECTIONS.iter().map(|(id, label, default)| (*id, *label, saved.get(*id).copied().unwrap_or(*default))).collect())
+pub fn permission_label(id: &str) -> Option<&'static str> {
+    PERMISSIONS.iter().find(|(i, _, _)| *i == id).map(|(_, l, _)| *l)
 }
 
-/// 섹션 하나를 켜거나 끈다. 모르는 id면 None, 아니면 이전 값.
-pub async fn set_partner_section(pool: &SqlitePool, id: &str, visible: bool) -> sqlx::Result<Option<bool>> {
-    let current = partner_sections(pool).await?;
-    let Some(before) = current.iter().find(|(i, _, _)| *i == id).map(|(_, _, v)| *v) else { return Ok(None) };
-    let map: std::collections::BTreeMap<String, bool> = current.iter().map(|(i, _, v)| (i.to_string(), if *i == id { visible } else { *v })).collect();
+/// 파트너의 권한 부여 상태(고정 순서). 옛 `partner_sections`(섹션 id → 켜짐)만 있으면 그것을 권한으로 옮겨 읽는다.
+pub async fn partner_permissions(pool: &SqlitePool) -> sqlx::Result<Vec<(&'static str, &'static str, bool)>> {
+    let json: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'partner_permissions'").fetch_optional(pool).await?;
+    let mut saved: std::collections::HashMap<String, bool> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    if saved.is_empty() {
+        let legacy: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'partner_sections'").fetch_optional(pool).await?;
+        let old: std::collections::HashMap<String, bool> = legacy.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+        for (id, on) in old {
+            saved.insert(format!("{id}:read"), on);
+            if id == "checklist" {
+                saved.insert("checklist:approve".to_string(), on);
+            }
+        }
+    }
+    Ok(PERMISSIONS.iter().map(|(id, label, default)| (*id, *label, saved.get(*id).copied().unwrap_or(*default))).collect())
+}
+
+/// 권한 하나를 주거나 거둔다. 모르는 권한이면 None, 아니면 이전 값.
+pub async fn set_partner_permission(pool: &SqlitePool, id: &str, granted: bool) -> sqlx::Result<Option<bool>> {
+    let Some(id) = normalize_permission(id) else { return Ok(None) };
+    let current = partner_permissions(pool).await?;
+    let before = current.iter().find(|(i, _, _)| *i == id).map(|(_, _, v)| *v).unwrap_or(false);
+    let map: std::collections::BTreeMap<String, bool> = current.iter().map(|(i, _, v)| (i.to_string(), if *i == id { granted } else { *v })).collect();
     let json = serde_json::to_string(&map).unwrap_or_default();
-    query("INSERT INTO spend_meta (key, value) VALUES ('partner_sections', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(json).execute(pool).await?;
+    query("INSERT INTO spend_meta (key, value) VALUES ('partner_permissions', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(json).execute(pool).await?;
     Ok(Some(before))
 }
 
