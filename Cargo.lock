@@ -1395,6 +1395,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "holiday-kr"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be69470ed9d37ccf51f727f2aaeae1c1c9c1f73455314999c21bcad3b3cab6a2"
+
+[[package]]
 name = "home"
 version = "0.5.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4011,6 +4017,7 @@ dependencies = [
  "bcrypt",
  "chrono",
  "dotenv",
+ "holiday-kr",
  "image",
  "jsonwebtoken",
  "poem",

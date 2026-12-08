@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
 use poem::Result;
 use sqlx::{query, query_as, query_scalar, SqlitePool};
 
@@ -1189,6 +1189,221 @@ pub async fn plan_view(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Op
     Ok(plan_view_from(&json, &spends, now.with_timezone(&kst()).date_naive()))
 }
 
+// ───────────────────────── 영업일·미리 알림 ─────────────────────────
+// 대출 원리금처럼 "표시 날짜가 비영업일이면 다음 영업일에 나가는" 출금을 며칠 전에 텔레그램으로 알린다.
+// 일정(`plan.items`)에 `remind_days`(예: [3, 1])와 `bizday`("next" 출금 / "prev" 급여)를 주면 된다. 대시보드 잔액 계산에는 영향이 없다
+// (원리금은 다른 계좌에서 나가므로 보통 종류를 `info`(알림)로 둔다).
+
+/// 은행 영업일인가: 평일이고 한국 공휴일이 아니다. 공휴일은 `holiday-kr` crate(한국천문연구원 특일 정보를 내장, 대체공휴일·임시공휴일 포함,
+/// 근로자의 날 포함, 주 1회 자동 갱신)를 쓴다. 그 crate가 다루는 범위(`holiday_kr::LAST_YEAR`) 밖의 해는 공휴일을 알 수 없어 **주말만 쉬는 날**로 본다.
+pub fn is_business_day(d: NaiveDate) -> bool {
+    use chrono::Weekday::{Sat, Sun};
+    if matches!(d.weekday(), Sat | Sun) {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (u16::try_from(d.year()), u8::try_from(d.month()), u8::try_from(d.day())) else { return true };
+    !holiday_kr::is_holiday(year, month, day).unwrap_or(false)
+}
+
+/// 공휴일 데이터가 이 날짜의 해를 다루는가.
+pub fn holidays_known(d: NaiveDate) -> bool {
+    u16::try_from(d.year()).is_ok_and(holiday_kr::is_covered)
+}
+
+/// `next`: 비영업일이면 다음 영업일(출금), `prev`: 이전 영업일(급여). 그 밖의 값이면 그대로.
+pub fn shift_business_day(d: NaiveDate, rule: Option<&str>) -> NaiveDate {
+    let step = |x: NaiveDate| match rule {
+        Some("next") => x.succ_opt(),
+        Some("prev") => x.pred_opt(),
+        _ => None,
+    };
+    let mut x = d;
+    for _ in 0..20 {
+        if is_business_day(x) {
+            break;
+        }
+        match step(x) {
+            Some(n) => x = n,
+            None => return d,
+        }
+    }
+    x
+}
+
+#[derive(serde::Deserialize)]
+struct ReminderItem {
+    date: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    amount: i64,
+    #[serde(default)]
+    kind: String,
+    repeat: Option<String>,
+    remind_days: Option<Vec<i64>>,
+    bizday: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReminderPlan {
+    #[serde(default)]
+    items: Vec<ReminderItem>,
+}
+
+/// 지금 보내야 할 미리 알림 한 건(같은 일정의 한 회차).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reminder {
+    pub title: String,
+    pub amount: i64,
+    pub kind: String,
+    /// 일정에 적힌 날짜
+    pub nominal: NaiveDate,
+    /// 영업일 보정을 거친 실제 날짜
+    pub actual: NaiveDate,
+    /// 오늘부터 실제 날짜까지 남은 일수(0이면 오늘)
+    pub days_left: i64,
+    /// 이번에 처리하는 알림 일수(아직 안 보낸 것)
+    pub due: Vec<i64>,
+    /// 보냈다고 기록할 키들
+    pub keys: Vec<String>,
+}
+
+fn nominal_dates(first: NaiveDate, repeat: Option<&str>, from: NaiveDate, to: NaiveDate) -> Vec<NaiveDate> {
+    if repeat != Some("monthly") {
+        return if first >= from && first <= to { vec![first] } else { vec![] };
+    }
+    let mut out = Vec::new();
+    let (mut y, mut m) = (first.year(), first.month());
+    for _ in 0..600 {
+        let day = first.day().min(days_in_month(y, m));
+        let Some(date) = NaiveDate::from_ymd_opt(y, m, day) else { break };
+        if date > to {
+            break;
+        }
+        if date >= from && date >= first {
+            out.push(date);
+        }
+        if m == 12 { y += 1; m = 1 } else { m += 1 }
+    }
+    out
+}
+
+/// 오늘 보내야 할 미리 알림. 알림 일수 `d`는 "실제 날짜의 d일 전"이고, `d`가 남은 일수보다 크거나 같으면(그날이 오늘이거나 이미 지났으면)
+/// 대상이다 — 일정을 늦게 등록했거나 서버가 쉬었어도 아직 안 보낸 알림은 한 번 보낸다. 이미 보낸 것(`is_sent`)과 지난 출금은 뺀다.
+pub fn reminders_due(plan_json: &str, today: NaiveDate, is_sent: &dyn Fn(&str) -> bool) -> Vec<Reminder> {
+    let Ok(plan) = serde_json::from_str::<ReminderPlan>(plan_json) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in &plan.items {
+        let mut days: Vec<i64> = item.remind_days.clone().unwrap_or_default().into_iter().filter(|d| (1..=30).contains(d)).collect();
+        days.sort_unstable_by(|a, b| b.cmp(a));
+        days.dedup();
+        let Some(first) = ymd(&item.date).filter(|_| !days.is_empty()) else { continue };
+        let from = today - chrono::Duration::days(10);
+        let to = today + chrono::Duration::days(45);
+        for nominal in nominal_dates(first, item.repeat.as_deref(), from, to) {
+            let actual = shift_business_day(nominal, item.bizday.as_deref());
+            if actual < today {
+                continue;
+            }
+            let days_left = (actual - today).num_days();
+            let (mut due, mut keys) = (Vec::new(), Vec::new());
+            for d in &days {
+                if *d >= days_left {
+                    let key = format!("reminder:{}|{}|{}", item.title, nominal, d);
+                    if !is_sent(&key) {
+                        due.push(*d);
+                        keys.push(key);
+                    }
+                }
+            }
+            if !due.is_empty() {
+                out.push(Reminder {
+                    title: item.title.clone(),
+                    amount: item.amount.abs(),
+                    kind: item.kind.clone(),
+                    nominal,
+                    actual,
+                    days_left,
+                    due,
+                    keys,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.actual.cmp(&b.actual).then_with(|| a.title.cmp(&b.title)));
+    out
+}
+
+fn korean_day(d: NaiveDate) -> String {
+    let w = ["월", "화", "수", "목", "금", "토", "일"][d.weekday().num_days_from_monday() as usize];
+    format!("{}/{}({})", d.month(), d.day(), w)
+}
+
+/// 여러 건을 한 메시지로 묶는다.
+pub fn reminder_message(list: &[Reminder]) -> String {
+    let mut lines = vec!["🔔 곧 있을 입출금 안내".to_string()];
+    for r in list {
+        let when = match r.days_left {
+            0 => "오늘".to_string(),
+            1 => "내일".to_string(),
+            n => format!("{n}일 뒤"),
+        };
+        let verb = if r.kind == "income" { "입금" } else { "출금" };
+        let shifted = if r.actual != r.nominal { format!(" · 표시 {}에서 영업일로 밀림", korean_day(r.nominal)) } else { String::new() };
+        lines.push(format!("• {} {} {}원 {verb} — {when}{shifted}", korean_day(r.actual), r.title, format_won(r.amount)));
+    }
+    if list.iter().any(|r| r.kind != "income") {
+        lines.push("출금 계좌에 잔액이 있는지 확인하세요.".to_string());
+    }
+    if list.iter().any(|r| !holidays_known(r.actual)) {
+        lines.push(format!("※ {}년 이후 공휴일은 아직 알 수 없어 주말만 반영했어요. 연휴가 있으면 출금일이 더 밀릴 수 있어요.", holiday_kr::LAST_YEAR));
+    }
+    lines.join("\n")
+}
+
+/// 지금 보낼 미리 알림을 모아 텔레그램으로 한 번 보낸다. 보낸 알림은 `spend_meta`에 기록해 다시 보내지 않는다.
+/// 먼저 기록하고 보낸 뒤 실패하면 기록을 지워 다음에 다시 시도한다(같은 알림이 두 번 가지 않게). 보낸 건수를 돌려준다.
+pub async fn send_due_reminders(pool: &SqlitePool, telegram: &Telegram, now: DateTime<Utc>) -> sqlx::Result<usize> {
+    let Some(json) = plan_json(pool).await? else { return Ok(0) };
+    let today = now.with_timezone(&kst()).date_naive();
+    let sent: std::collections::HashSet<String> =
+        query_scalar("SELECT key FROM spend_meta WHERE key LIKE 'reminder:%'").fetch_all(pool).await?.into_iter().collect();
+    let due = reminders_due(&json, today, &|k| sent.contains(k));
+    if due.is_empty() {
+        return Ok(0);
+    }
+    let marker = today.to_string();
+    for key in due.iter().flat_map(|r| r.keys.iter()) {
+        query("INSERT OR IGNORE INTO spend_meta (key, value) VALUES (?, ?)").bind(key).bind(&marker).execute(pool).await?;
+    }
+    match telegram.send(&reminder_message(&due)).await {
+        Ok(()) => Ok(due.len()),
+        Err(reason) => {
+            eprintln!("[spend] 미리 알림 전송 실패: {reason}");
+            for key in due.iter().flat_map(|r| r.keys.iter()) {
+                query("DELETE FROM spend_meta WHERE key = ?").bind(key).execute(pool).await?;
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// 10분마다 확인하되 한국 시간 오전 9시 이후에만 보낸다. 텔레그램이 꺼져 있으면(환경변수 없음) 아무것도 하지 않는다.
+pub fn spawn_reminder_worker(pool: SqlitePool, telegram: Option<Telegram>) {
+    let Some(telegram) = telegram else { return };
+    tokio::spawn(async move {
+        loop {
+            let now = Utc::now();
+            if now.with_timezone(&kst()).hour() >= 9 {
+                if let Err(err) = send_due_reminders(&pool, &telegram, now).await {
+                    eprintln!("[spend] 미리 알림 확인 실패: {err}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+        }
+    });
+}
+
 // ───────────────────────── 텔레그램 ─────────────────────────
 
 /// 텔레그램 봇 설정. 토큰은 환경변수에서만 읽고 로그·응답에 싣지 않는다.
@@ -1316,6 +1531,99 @@ mod tests {
         let msg = build_message(&input);
         assert!(msg.starts_with("↩️ 취소 커피 -3,000원 (매머드익스프레스)"), "{msg}");
         assert!(!msg.contains("한도 임박"));
+    }
+
+    fn d(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    #[test]
+    fn business_days_skip_weekends_and_korean_holidays() {
+        assert!(is_business_day(d("2026-12-24")));
+        assert!(!is_business_day(d("2026-12-25")), "성탄절");
+        assert!(!is_business_day(d("2026-12-26")), "토요일");
+        assert!(!is_business_day(d("2027-01-01")), "신정");
+        assert!(!is_business_day(d("2027-02-09")), "설날 대체공휴일");
+        assert!(!is_business_day(d("2027-03-01")), "삼일절");
+        assert!(!is_business_day(d("2027-05-01")), "근로자의 날(은행 휴무)");
+    }
+
+    #[test]
+    fn years_the_holiday_data_does_not_cover_fall_back_to_weekends_only() {
+        // 데이터가 있는 해(현재 ~2028)와 없는 해를 구분한다. 없는 해는 평일이면 영업일.
+        assert!(holidays_known(d("2027-12-31")));
+        assert!(!holidays_known(d("2099-01-01")));
+        assert!(is_business_day(d("2099-01-01")), "모르는 해의 신정도 평일이면 영업일로 본다(주말만 반영)");
+        assert!(!is_business_day(d("2099-01-03")), "모르는 해라도 일요일은 쉰다");
+        let late = Reminder { title: "x".into(), amount: 1, kind: "info".into(), nominal: d("2099-01-02"), actual: d("2099-01-02"), days_left: 3, due: vec![3], keys: vec![] };
+        assert!(reminder_message(&[late]).contains("공휴일은 아직 알 수 없어"));
+    }
+
+    #[test]
+    fn debits_move_to_the_next_business_day_and_salary_to_the_previous() {
+        // 실제 관측: 10/31(토) 말일 이자는 11/2(월), 11/1(일) 자동이체는 11/2(월), 10/10(토)·10/11(일) 원리금은 10/12(월), 급여 10/31(토)은 10/30(금)
+        assert_eq!(shift_business_day(d("2026-10-31"), Some("next")), d("2026-11-02"));
+        assert_eq!(shift_business_day(d("2026-11-01"), Some("next")), d("2026-11-02"));
+        assert_eq!(shift_business_day(d("2026-10-10"), Some("next")), d("2026-10-12"));
+        assert_eq!(shift_business_day(d("2026-10-11"), Some("next")), d("2026-10-12"));
+        assert_eq!(shift_business_day(d("2026-10-31"), Some("prev")), d("2026-10-30"));
+        // 연휴가 낀 경우, 보정이 없으면 그대로
+        assert_eq!(shift_business_day(d("2027-01-01"), Some("next")), d("2027-01-04"));
+        assert_eq!(shift_business_day(d("2027-02-28"), Some("next")), d("2027-03-02"));
+        assert_eq!(shift_business_day(d("2027-01-01"), None), d("2027-01-01"));
+        assert_eq!(shift_business_day(d("2026-12-10"), Some("next")), d("2026-12-10"), "영업일이면 그대로");
+    }
+
+    const REMIND_PLAN: &str = r#"{"items":[
+        {"date":"2026-12-01","title":"광주은행 원리금","amount":428909,"kind":"info","repeat":"monthly","remind_days":[3,1],"bizday":"next"},
+        {"date":"2026-12-10","title":"기업은행 원리금(3400031)","amount":204400,"kind":"info","repeat":"monthly","remind_days":[3,1],"bizday":"next"},
+        {"date":"2026-12-31","title":"신한 기존대출 이자","amount":21520,"kind":"info","repeat":"monthly","remind_days":[3],"bizday":"next"},
+        {"date":"2026-12-20","title":"알림 없는 일정","amount":1,"kind":"expense","repeat":"monthly"}]}"#;
+
+    #[test]
+    fn reminders_follow_the_shifted_date_not_the_printed_one() {
+        let none = |_: &str| false;
+        // 1/1(신정) 광주 출금은 1/4(월)로 밀린다: 3일 전 = 1/1, 1일 전 = 1/3
+        assert!(reminders_due(REMIND_PLAN, d("2026-12-29"), &none).iter().all(|r| r.title != "광주은행 원리금" || r.nominal != d("2027-01-01")), "6일 전엔 아직 안 보낸다");
+        let on_time = reminders_due(REMIND_PLAN, d("2027-01-01"), &none);
+        let gj: Vec<_> = on_time.iter().filter(|r| r.title == "광주은행 원리금").collect();
+        assert_eq!(gj.len(), 1);
+        assert_eq!((gj[0].nominal, gj[0].actual, gj[0].days_left, gj[0].due.clone()), (d("2027-01-01"), d("2027-01-04"), 3, vec![3]));
+        // 1일 전(1/3 일요일)엔 3일 전 알림이 이미 갔으면 1일 전만
+        let sent3 = |k: &str| k == "reminder:광주은행 원리금|2027-01-01|3";
+        let later = reminders_due(REMIND_PLAN, d("2027-01-03"), &sent3);
+        let gj2: Vec<_> = later.iter().filter(|r| r.title == "광주은행 원리금").collect();
+        assert_eq!(gj2.len(), 1);
+        assert_eq!(gj2[0].due, vec![1]);
+        // 말일 일정은 짧은 달로 당겨지고(2/28) 그날이 일요일·다음날이 삼일절이라 3/2로 밀린다: 3일 전 = 2/27
+        let eom = reminders_due(REMIND_PLAN, d("2027-02-27"), &none);
+        let sh: Vec<_> = eom.iter().filter(|r| r.title == "신한 기존대출 이자").collect();
+        assert_eq!((sh[0].nominal, sh[0].actual, sh[0].days_left), (d("2027-02-28"), d("2027-03-02"), 3));
+        // 알림 일수가 없는 일정은 절대 대상이 아니다
+        assert!(reminders_due(REMIND_PLAN, d("2026-12-19"), &none).iter().all(|r| r.title != "알림 없는 일정"));
+    }
+
+    #[test]
+    fn a_late_registration_still_gets_one_catch_up_reminder() {
+        // 12/8에 등록: 12/10 출금의 3일 전(12/7)은 이미 지났다 → 지금 3일 전 알림을 한 번(2일 남음), 1일 전은 12/9에.
+        let r = reminders_due(REMIND_PLAN, d("2026-12-08"), &|_| false);
+        let ibk: Vec<_> = r.iter().filter(|x| x.title.starts_with("기업은행")).collect();
+        assert_eq!((ibk[0].days_left, ibk[0].due.clone()), (2, vec![3]));
+        let next_day = reminders_due(REMIND_PLAN, d("2026-12-09"), &|k| k.ends_with("|3"));
+        assert_eq!(next_day.iter().find(|x| x.title.starts_with("기업은행")).unwrap().due, vec![1]);
+        // 출금이 지난 뒤에는 보내지 않는다
+        assert!(reminders_due(REMIND_PLAN, d("2026-12-11"), &|_| false).iter().all(|x| !x.title.starts_with("기업은행") || x.nominal != d("2026-12-10")));
+    }
+
+    #[test]
+    fn reminder_message_lists_dates_amounts_and_shifts() {
+        let list = reminders_due(REMIND_PLAN, d("2027-01-01"), &|_| false);
+        let msg = reminder_message(&list);
+        assert!(msg.starts_with("🔔 곧 있을 입출금 안내"), "{msg}");
+        assert!(msg.contains("• 1/4(월) 광주은행 원리금 428,909원 출금 — 3일 뒤 · 표시 1/1(금)에서 영업일로 밀림"), "{msg}");
+        assert!(msg.ends_with("출금 계좌에 잔액이 있는지 확인하세요."), "{msg}");
+        let today = reminder_message(&[Reminder { title: "x".into(), amount: 5, kind: "income".into(), nominal: d("2026-12-10"), actual: d("2026-12-10"), days_left: 0, due: vec![1], keys: vec![] }]);
+        assert!(today.contains("5원 입금 — 오늘") && !today.contains("잔액이 있는지"), "{today}");
     }
 
     #[test]

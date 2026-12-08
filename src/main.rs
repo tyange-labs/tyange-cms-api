@@ -140,6 +140,9 @@ async fn main() -> Result<(), std::io::Error> {
         gotolib_push::spawn_worker(db.clone(), service.clone());
     }
 
+    // 대출 원리금 같은 출금을 며칠 전에 텔레그램으로 알리는 작업(일정의 `remind_days`). 텔레그램이 꺼져 있으면 아무것도 안 한다.
+    spend::spawn_reminder_worker(db.clone(), spend::Telegram::from_env());
+
     // API 키 확인용. AuthGuard가 요청 데이터에서 꺼내 쓴다(lib 크레이트의 타입이라 AppState와 따로 싣는다).
     let api_keys = tyange_cms_api::auth::api_key::ApiKeyVerifier::new(db.clone());
 

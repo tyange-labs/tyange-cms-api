@@ -119,6 +119,12 @@ pub struct PlanItem {
     pub amount: i64,
     /// `expense` | `income` | `info`
     pub kind: String,
+    /// 미리 알림: 실제 날짜의 며칠 전에 텔레그램으로 알릴지(예: `[3, 1]`, 1~30일, 최대 3개). 없으면 알리지 않는다.
+    #[serde(default)]
+    pub remind_days: Option<Vec<i64>>,
+    /// 영업일 보정: `next`(비영업일이면 다음 영업일 — 출금), `prev`(이전 영업일 — 급여). 알림 날짜 계산에만 쓴다.
+    #[serde(default)]
+    pub bizday: Option<String>,
     /// 반복: 없으면 한 번만, `monthly`면 `date`의 일(日)에 매달(짧은 달은 말일). `date`부터 시작한다.
     #[serde(default)]
     pub repeat: Option<String>,
@@ -197,6 +203,17 @@ fn validate_plan(plan: &Plan) -> Result<(), String> {
         }
         if item.amount.abs() > MAX_MONEY {
             return Err(format!("items[{i}].amount 가 너무 큽니다."));
+        }
+        if let Some(days) = &item.remind_days {
+            let mut sorted = days.clone();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if days.len() > 3 || sorted.len() != days.len() || days.iter().any(|d| !(1..=30).contains(d)) {
+                return Err(format!("items[{i}].remind_days 는 1~30 사이의 서로 다른 값 최대 3개여야 합니다."));
+            }
+        }
+        if item.bizday.as_deref().is_some_and(|b| !matches!(b, "next" | "prev")) {
+            return Err(format!("items[{i}].bizday 는 비우거나 next, prev 여야 합니다."));
         }
         if item.repeat.as_deref().is_some_and(|r| r != "monthly") {
             return Err(format!("items[{i}].repeat 는 비우거나 monthly 여야 합니다."));
