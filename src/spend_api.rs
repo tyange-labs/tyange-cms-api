@@ -128,6 +128,9 @@ pub struct PlanItem {
     /// 입금해야 할 계좌(`은행명 계좌번호`). 미리 알림에 복사하기 쉽게 실린다.
     #[serde(default)]
     pub pay_to: Option<String>,
+    /// 출납 체크리스트에 올릴지(반드시 내야 하는 돈). 켜면 회차마다 승인을 모은다.
+    #[serde(default)]
+    pub checklist: Option<bool>,
     /// 반복: 없으면 한 번만, `monthly`면 `date`의 일(日)에 매달(짧은 달은 말일). `date`부터 시작한다.
     #[serde(default)]
     pub repeat: Option<String>,
@@ -156,6 +159,46 @@ pub struct Plan {
     /// 화면은 그 이후의 결제·일정만 반영한다. 없으면 `kept`는 기간 시작 때 가진 돈이다.
     #[serde(default)]
     pub balance_at: Option<String>,
+}
+
+#[derive(Debug, Object)]
+pub struct ApprovalItem {
+    /// 승인자 표시 이름
+    pub label: String,
+    /// 승인한 시각(KST ISO). 아직이면 null.
+    pub at: Option<String>,
+}
+
+#[derive(Debug, Object)]
+pub struct ChecklistItem {
+    /// 회차 키(승인·취소 때 그대로 보낸다)
+    pub key: String,
+    pub title: String,
+    pub amount: i64,
+    /// 일정에 적힌 날짜
+    pub nominal: String,
+    /// 영업일 보정을 거친 실제 날짜
+    pub actual: String,
+    pub pay_to: Option<String>,
+    pub approvals: Vec<ApprovalItem>,
+    /// 모든 승인자가 승인했다
+    pub confirmed: bool,
+    /// 지금 이 키의 주인이 이미 승인했는지
+    pub approved_by_me: bool,
+}
+
+#[derive(Debug, Object)]
+pub struct Checklist {
+    pub items: Vec<ChecklistItem>,
+    /// 이 키가 승인자인지(아니면 목록만 볼 수 있다)
+    pub can_approve: bool,
+    /// 이 키의 표시 이름(승인자일 때)
+    pub me: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, Object)]
+pub struct ApproveRequest {
+    pub key: String,
 }
 
 #[derive(Debug, Object)]
@@ -287,6 +330,28 @@ fn amount_text(value: &serde_json::Value) -> Option<String> {
         serde_json::Value::Number(n) => Some(n.to_string()),
         serde_json::Value::String(s) => Some(s.clone()),
         _ => None,
+    }
+}
+
+impl SpendApi {
+    async fn set_check(&self, user: &AuthenticatedUser, key: &str, approve: bool) -> poem::Result<Json<ApiResponse<serde_json::Value>>> {
+        ensure_dashboard(user)?;
+        let approvers = spend::approvers(&self.state.db).await.map_err(db_error)?;
+        let name = spend::key_name(&self.state.db, user.api_key_id).await;
+        let Some(me) = name.as_ref().and_then(|n| approvers.iter().find(|a| &a.key == n)) else {
+            return Err(poem::Error::from_string("승인자로 등록된 키만 승인할 수 있습니다.", StatusCode::FORBIDDEN));
+        };
+        // 키는 실제 체크리스트 회차여야 한다(`제목|일정 날짜`).
+        let nominal = key.rsplit_once('|').and_then(|(_, d)| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).ok_or_else(|| bad_request("key 모양이 올바르지 않습니다."))?;
+        let json = spend::plan_json(&self.state.db).await.map_err(db_error)?.unwrap_or_default();
+        let known = spend::checklist_occurrences(&json, nominal - chrono::Duration::days(15), nominal + chrono::Duration::days(15)).iter().any(|o| o.key == key);
+        if !known {
+            return Err(bad_request("체크리스트에 없는 회차입니다."));
+        }
+        spend::set_approval(&self.state.db, key, &me.key, approve).await.map_err(db_error)?;
+        let title = key.rsplit_once('|').map_or(key, |(t, _)| t);
+        spend::audit(&self.state.db, &format!("키:{}", me.key), if approve { "출납 승인" } else { "출납 승인 취소" }, &format!("{title} {nominal}")).await;
+        Ok(Json(ApiResponse { status: true, data: Some(serde_json::json!({ "key": key, "approved": approve })), message: None }))
     }
 }
 
@@ -440,6 +505,46 @@ impl SpendApi {
             .map(|r| AuditItem { audit_id: r.audit_id, at: spend::kst_iso(&r.at), actor: r.actor, action: r.action, summary: r.summary })
             .collect();
         Ok(Json(ApiResponse { status: true, data: Some(AuditList { audit }), message: None }))
+    }
+
+    /// 출납 체크리스트: `from`~`to`(양 끝 포함, 실제 출금일 기준, 기본은 이번 달)의 회차와 승인 현황. 관리자·대시보드 키 전용.
+    #[oai(path = "/spend/checklist", method = "get")]
+    async fn get_checklist(&self, guard: AuthGuard, from: Query<Option<String>>, to: Query<Option<String>>) -> poem::Result<Json<ApiResponse<Checklist>>> {
+        ensure_dashboard(&guard.0)?;
+        let (from, to) = spend::checklist_range(Utc::now(), from.0.as_deref(), to.0.as_deref()).map_err(|m| bad_request(&m))?;
+        let json = spend::plan_json(&self.state.db).await.map_err(db_error)?.unwrap_or_default();
+        let occ = spend::checklist_occurrences(&json, from, to);
+        let keys: Vec<String> = occ.iter().map(|o| o.key.clone()).collect();
+        let approvals = spend::check_approvals(&self.state.db, &keys).await.map_err(db_error)?;
+        let approvers = spend::approvers(&self.state.db).await.map_err(db_error)?;
+        let me_actor = spend::key_name(&self.state.db, guard.0.api_key_id).await;
+        let me = me_actor.as_ref().and_then(|n| approvers.iter().find(|a| &a.key == n));
+        let items = occ
+            .into_iter()
+            .map(|o| {
+                let given = approvals.get(&o.key).cloned().unwrap_or_default();
+                let list: Vec<ApprovalItem> = approvers
+                    .iter()
+                    .map(|a| ApprovalItem { label: a.label.clone(), at: given.iter().find(|(actor, _)| actor == &a.key).map(|(_, at)| spend::kst_iso(at)) })
+                    .collect();
+                let confirmed = !approvers.is_empty() && list.iter().all(|a| a.at.is_some());
+                let approved_by_me = me.is_some_and(|m| given.iter().any(|(actor, _)| actor == &m.key));
+                ChecklistItem { key: o.key, title: o.title, amount: o.amount, nominal: o.nominal.to_string(), actual: o.actual.to_string(), pay_to: o.pay_to, approvals: list, confirmed, approved_by_me }
+            })
+            .collect();
+        Ok(Json(ApiResponse { status: true, data: Some(Checklist { items, can_approve: me.is_some(), me: me.map(|m| m.label.clone()) }), message: None }))
+    }
+
+    /// 회차 하나에 내 승인을 남긴다(이미 했으면 그대로). 승인자로 등록된 키만 할 수 있다.
+    #[oai(path = "/spend/checklist/approve", method = "post")]
+    async fn approve_checklist(&self, guard: AuthGuard, body: Json<ApproveRequest>) -> poem::Result<Json<ApiResponse<serde_json::Value>>> {
+        self.set_check(&guard.0, &body.0.key, true).await
+    }
+
+    /// 내 승인을 거둔다.
+    #[oai(path = "/spend/checklist/unapprove", method = "post")]
+    async fn unapprove_checklist(&self, guard: AuthGuard, body: Json<ApproveRequest>) -> poem::Result<Json<ApiResponse<serde_json::Value>>> {
+        self.set_check(&guard.0, &body.0.key, false).await
     }
 
     /// 이번 달(KST) 카테고리별 누적과 한도 대비 비율, 이번 주 전체 합계. 관리자·대시보드 키 전용.
