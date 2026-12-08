@@ -131,6 +131,9 @@ pub struct PlanItem {
     /// 출납 체크리스트에 올릴지(반드시 내야 하는 돈). 켜면 회차마다 승인을 모은다.
     #[serde(default)]
     pub checklist: Option<bool>,
+    /// 캘린더에서 어느 층(`income`·`loan`·`fixed`·`card`)에 보일지. 비우면 종류와 제목으로 추정한다. 표시 전용이라 잔액 계산에는 영향이 없다.
+    #[serde(default)]
+    pub layer: Option<String>,
     /// 반복: 없으면 한 번만, `monthly`면 `date`의 일(日)에 매달(짧은 달은 말일). `date`부터 시작한다.
     #[serde(default)]
     pub repeat: Option<String>,
@@ -260,6 +263,9 @@ fn validate_plan(plan: &Plan) -> Result<(), String> {
         }
         if item.bizday.as_deref().is_some_and(|b| !matches!(b, "next" | "prev")) {
             return Err(format!("items[{i}].bizday 는 비우거나 next, prev 여야 합니다."));
+        }
+        if item.layer.as_deref().is_some_and(|l| !matches!(l, "income" | "loan" | "fixed" | "card")) {
+            return Err(format!("items[{i}].layer 는 비우거나 income, loan, fixed, card 여야 합니다."));
         }
         if item.repeat.as_deref().is_some_and(|r| r != "monthly") {
             return Err(format!("items[{i}].repeat 는 비우거나 monthly 여야 합니다."));
