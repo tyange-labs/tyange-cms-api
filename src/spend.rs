@@ -1194,16 +1194,20 @@ pub async fn plan_view(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Op
 // 일정(`plan.items`)에 `remind_days`(예: [3, 1])와 `bizday`("next" 출금 / "prev" 급여)를 주면 된다. 대시보드 잔액 계산에는 영향이 없다
 // (원리금은 다른 계좌에서 나가므로 보통 종류를 `info`(알림)로 둔다).
 
-mod holidays;
-
-/// 은행 영업일인가: 평일이고 공휴일 표(`holidays.rs`, 2026~2030)에 없다.
+/// 은행 영업일인가: 평일이고 한국 공휴일이 아니다. 공휴일은 `holiday-kr` crate(한국천문연구원 특일 정보를 내장, 대체공휴일·임시공휴일 포함,
+/// 근로자의 날 포함, 주 1회 자동 갱신)를 쓴다. 그 crate가 다루는 범위(`holiday_kr::LAST_YEAR`) 밖의 해는 공휴일을 알 수 없어 **주말만 쉬는 날**로 본다.
 pub fn is_business_day(d: NaiveDate) -> bool {
     use chrono::Weekday::{Sat, Sun};
     if matches!(d.weekday(), Sat | Sun) {
         return false;
     }
-    let text = d.format("%Y-%m-%d").to_string();
-    !holidays::KR_HOLIDAYS.contains(&text.as_str())
+    let (Ok(year), Ok(month), Ok(day)) = (u16::try_from(d.year()), u8::try_from(d.month()), u8::try_from(d.day())) else { return true };
+    !holiday_kr::is_holiday(year, month, day).unwrap_or(false)
+}
+
+/// 공휴일 데이터가 이 날짜의 해를 다루는가.
+pub fn holidays_known(d: NaiveDate) -> bool {
+    u16::try_from(d.year()).is_ok_and(holiday_kr::is_covered)
 }
 
 /// `next`: 비영업일이면 다음 영업일(출금), `prev`: 이전 영업일(급여). 그 밖의 값이면 그대로.
@@ -1350,6 +1354,9 @@ pub fn reminder_message(list: &[Reminder]) -> String {
     }
     if list.iter().any(|r| r.kind != "income") {
         lines.push("출금 계좌에 잔액이 있는지 확인하세요.".to_string());
+    }
+    if list.iter().any(|r| !holidays_known(r.actual)) {
+        lines.push(format!("※ {}년 이후 공휴일은 아직 알 수 없어 주말만 반영했어요. 연휴가 있으면 출금일이 더 밀릴 수 있어요.", holiday_kr::LAST_YEAR));
     }
     lines.join("\n")
 }
@@ -1539,6 +1546,17 @@ mod tests {
         assert!(!is_business_day(d("2027-02-09")), "설날 대체공휴일");
         assert!(!is_business_day(d("2027-03-01")), "삼일절");
         assert!(!is_business_day(d("2027-05-01")), "근로자의 날(은행 휴무)");
+    }
+
+    #[test]
+    fn years_the_holiday_data_does_not_cover_fall_back_to_weekends_only() {
+        // 데이터가 있는 해(현재 ~2028)와 없는 해를 구분한다. 없는 해는 평일이면 영업일.
+        assert!(holidays_known(d("2027-12-31")));
+        assert!(!holidays_known(d("2099-01-01")));
+        assert!(is_business_day(d("2099-01-01")), "모르는 해의 신정도 평일이면 영업일로 본다(주말만 반영)");
+        assert!(!is_business_day(d("2099-01-03")), "모르는 해라도 일요일은 쉰다");
+        let late = Reminder { title: "x".into(), amount: 1, kind: "info".into(), nominal: d("2099-01-02"), actual: d("2099-01-02"), days_left: 3, due: vec![3], keys: vec![] };
+        assert!(reminder_message(&[late]).contains("공휴일은 아직 알 수 없어"));
     }
 
     #[test]
