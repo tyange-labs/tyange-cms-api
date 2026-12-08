@@ -197,6 +197,12 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
             action TEXT NOT NULL,
             summary TEXT NOT NULL
         )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_check (
+            check_key TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (check_key, actor)
+        )"#,
         r#"CREATE TABLE IF NOT EXISTS spend_rule (
             rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
             keyword TEXT NOT NULL UNIQUE,
@@ -1243,6 +1249,7 @@ struct ReminderItem {
     remind_days: Option<Vec<i64>>,
     bizday: Option<String>,
     pay_to: Option<String>,
+    checklist: Option<bool>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1474,6 +1481,108 @@ impl Telegram {
             Err(format!("텔레그램 응답 {}", response.status().as_u16()))
         }
     }
+}
+
+
+// ───────────── 출납 체크리스트 ─────────────
+// 일정에 `checklist: true`를 준 항목(반드시 내야 하는 돈: 대출 원리금 등)의 회차마다 승인을 모은다.
+// 회차 키 = `제목|일정 날짜`. 승인자는 `spend_meta`의 `approvers`(JSON: [{"key":"API 키 이름","label":"표시 이름"}…])에 적힌 키들이고,
+// **모든 승인자가 승인해야 확정**이다. 이름·키 이름은 코드가 아니라 운영 DB에만 둔다.
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct Approver {
+    pub key: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOcc {
+    pub key: String,
+    pub title: String,
+    pub amount: i64,
+    pub nominal: NaiveDate,
+    pub actual: NaiveDate,
+    pub pay_to: Option<String>,
+}
+
+/// `[from, to]`(양 끝 포함) 안에 **실제 출금일**이 있는 체크리스트 회차.
+pub fn checklist_occurrences(plan_json: &str, from: NaiveDate, to: NaiveDate) -> Vec<CheckOcc> {
+    let Ok(plan) = serde_json::from_str::<ReminderPlan>(plan_json) else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in plan.items.iter().filter(|i| i.checklist == Some(true)) {
+        let Some(first) = ymd(&item.date) else { continue };
+        for nominal in nominal_dates(first, item.repeat.as_deref(), from - chrono::Duration::days(10), to + chrono::Duration::days(10)) {
+            let actual = shift_business_day(nominal, item.bizday.as_deref());
+            if actual < from || actual > to {
+                continue;
+            }
+            out.push(CheckOcc {
+                key: format!("{}|{}", item.title, nominal),
+                title: item.title.clone(),
+                amount: item.amount.abs(),
+                nominal,
+                actual,
+                pay_to: item.pay_to.clone().filter(|p| !p.trim().is_empty()),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.actual.cmp(&b.actual).then_with(|| a.title.cmp(&b.title)));
+    out
+}
+
+/// 조회 범위: 둘 다 주면 그 범위, 아니면 `now`가 속한 달(KST) 전체. 최대 400일.
+pub fn checklist_range(now: DateTime<Utc>, from: Option<&str>, to: Option<&str>) -> Result<(NaiveDate, NaiveDate), String> {
+    match (from, to) {
+        (Some(f), Some(t)) => {
+            let (f, t) = (ymd(f).ok_or("from 은 YYYY-MM-DD 여야 합니다.")?, ymd(t).ok_or("to 는 YYYY-MM-DD 여야 합니다.")?);
+            if t < f || (t - f).num_days() > 400 {
+                return Err("기간은 from ≤ to, 최대 400일이어야 합니다.".to_string());
+            }
+            Ok((f, t))
+        }
+        (None, None) => {
+            let today = now.with_timezone(&kst()).date_naive();
+            let first = today.with_day(1).unwrap_or(today);
+            Ok((first, first.with_day(days_in_month(first.year(), first.month())).unwrap_or(first)))
+        }
+        _ => Err("from 과 to 는 함께 주어야 합니다.".to_string()),
+    }
+}
+
+/// API 키 이름(승인자 식별용). 키가 아니면 None.
+pub async fn key_name(pool: &SqlitePool, api_key_id: Option<i64>) -> Option<String> {
+    let id = api_key_id?;
+    query_scalar("SELECT name FROM api_keys WHERE api_key_id = ?").bind(id).fetch_optional(pool).await.ok().flatten()
+}
+
+pub async fn approvers(pool: &SqlitePool) -> sqlx::Result<Vec<Approver>> {
+    let json: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'approvers'").fetch_optional(pool).await?;
+    Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
+}
+
+/// 회차별 승인(`check_key` → [(actor, at)]).
+pub async fn check_approvals(pool: &SqlitePool, keys: &[String]) -> sqlx::Result<std::collections::HashMap<String, Vec<(String, String)>>> {
+    let mut map: std::collections::HashMap<String, Vec<(String, String)>> = std::collections::HashMap::new();
+    if keys.is_empty() {
+        return Ok(map);
+    }
+    let rows: Vec<(String, String, String)> = sqlx::query_as("SELECT check_key, actor, at FROM spend_check").fetch_all(pool).await?;
+    let wanted: std::collections::HashSet<&String> = keys.iter().collect();
+    for (k, actor, at) in rows {
+        if wanted.contains(&k) {
+            map.entry(k).or_default().push((actor, at));
+        }
+    }
+    Ok(map)
+}
+
+pub async fn set_approval(pool: &SqlitePool, check_key: &str, actor: &str, approve: bool) -> sqlx::Result<()> {
+    if approve {
+        query("INSERT OR IGNORE INTO spend_check (check_key, actor) VALUES (?, ?)").bind(check_key).bind(actor).execute(pool).await?;
+    } else {
+        query("DELETE FROM spend_check WHERE check_key = ? AND actor = ?").bind(check_key).bind(actor).execute(pool).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1827,5 +1936,20 @@ mod tests {
         assert_eq!(kst_iso("2026-12-07 06:43:00"), "2026-12-07T15:43:00+09:00");
         assert_eq!(kst_iso("2026-12-09 15:30:00"), "2026-12-10T00:30:00+09:00");
         assert_eq!(kst_iso("깨진 값"), "깨진 값");
+    }
+
+    #[test]
+    fn checklist_lists_shifted_occurrences_in_range() {
+        let plan = r#"{"items":[
+            {"date":"2026-12-01","title":"A 원리금","amount":100,"kind":"info","repeat":"monthly","bizday":"next","checklist":true,"pay_to":"X 1"},
+            {"date":"2026-12-05","title":"체크 안 함","amount":5,"kind":"info","repeat":"monthly"}
+        ]}"#;
+        let list = checklist_occurrences(plan, d("2027-01-01"), d("2027-01-31"));
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].nominal, list[0].actual), (d("2027-01-01"), d("2027-01-04")));
+        assert_eq!(list[0].key, "A 원리금|2027-01-01");
+        assert_eq!(list[0].pay_to.as_deref(), Some("X 1"));
+        // 실제 날짜가 범위 밖이면 빠진다(1/1 → 1/4)
+        assert!(checklist_occurrences(plan, d("2027-01-01"), d("2027-01-03")).is_empty());
     }
 }

@@ -886,3 +886,87 @@ async fn due_reminders_are_sent_once_and_retried_when_telegram_fails() {
     let day = chrono::DateTime::parse_from_rfc3339("2026-12-10T09:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
     assert_eq!(spend::send_due_reminders(&h.pool, &telegram, day).await.unwrap(), 0);
 }
+
+impl Harness {
+    async fn named_key(&self, name: &str, role: &str) -> String {
+        let response = self
+            .cli
+            .post("/admin/api-keys")
+            .header("Authorization", jwt("admin", "admin"))
+            .body_json(&json!({ "name": name, "role": role }))
+            .send()
+            .await;
+        let body: Value = response.json().await.value().deserialize();
+        body["data"]["key"].as_str().unwrap().to_string()
+    }
+
+    async fn call(&self, method: &str, path: &str, key: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let req = match method {
+            "post" => self.cli.post(path),
+            _ => self.cli.get(path),
+        }
+        .header("Authorization", format!("Bearer {key}"));
+        let response = match body {
+            Some(b) => req.body_json(&b).send().await,
+            None => req.send().await,
+        };
+        let status = response.0.status();
+        let text = response.0.into_body().into_string().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+#[tokio::test]
+async fn checklist_is_confirmed_only_when_every_approver_approves() {
+    let h = harness(None).await;
+    let a = h.named_key("key-a", "dashboard").await;
+    let b = h.named_key("key-b", "dashboard").await;
+    let outsider = h.named_key("key-c", "dashboard").await;
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [
+            { "date": "2026-12-10", "title": "원리금 가", "amount": 1000, "kind": "info", "repeat": "monthly", "checklist": true, "pay_to": "은행 1" },
+            { "date": "2026-12-10", "title": "체크 안 함", "amount": 5, "kind": "info" }
+        ] }),
+    )
+    .await;
+    let list = "/spend/checklist?from=2026-12-01&to=2026-12-31";
+
+    // 승인자가 정해지기 전에는 아무도 확정할 수 없다.
+    let (status, _) = h.call("post", "/spend/checklist/approve", &a, Some(json!({ "key": "원리금 가|2026-12-10" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    query("INSERT INTO spend_meta (key, value) VALUES ('approvers', ?)")
+        .bind(r#"[{"key":"key-a","label":"가"},{"key":"key-b","label":"나"}]"#)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+
+    let (_, got) = h.call("get", list, &a, None).await;
+    let items = got["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "체크리스트로 지정한 일정만");
+    assert_eq!(items[0]["pay_to"], "은행 1");
+    assert_eq!((got["data"]["can_approve"].as_bool(), got["data"]["me"].as_str()), (Some(true), Some("가")));
+    assert_eq!(items[0]["confirmed"], false);
+
+    // 승인자가 아닌 키는 목록은 보지만 승인은 못 한다.
+    let (status, _) = h.call("post", "/spend/checklist/approve", &outsider, Some(json!({ "key": "원리금 가|2026-12-10" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 없는 회차는 거절
+    let (status, _) = h.call("post", "/spend/checklist/approve", &a, Some(json!({ "key": "없음|2026-12-10" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = h.call("post", "/spend/checklist/approve", &a, Some(json!({ "key": "원리금 가|2026-12-10" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, got) = h.call("get", list, &b, None).await;
+    assert_eq!((got["data"]["items"][0]["confirmed"].as_bool(), got["data"]["items"][0]["approved_by_me"].as_bool()), (Some(false), Some(false)));
+
+    h.call("post", "/spend/checklist/approve", &b, Some(json!({ "key": "원리금 가|2026-12-10" }))).await;
+    let (_, got) = h.call("get", list, &b, None).await;
+    assert_eq!(got["data"]["items"][0]["confirmed"], true);
+
+    // 승인을 거두면 다시 미확정
+    h.call("post", "/spend/checklist/unapprove", &a, Some(json!({ "key": "원리금 가|2026-12-10" }))).await;
+    let (_, got) = h.call("get", list, &a, None).await;
+    assert_eq!((got["data"]["items"][0]["confirmed"].as_bool(), got["data"]["items"][0]["approved_by_me"].as_bool()), (Some(false), Some(false)));
+}
