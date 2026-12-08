@@ -1015,18 +1015,26 @@ async fn plan_item_layer_is_kept_and_validated() {
 }
 
 #[tokio::test]
-async fn partner_key_sees_only_the_sections_the_admin_turned_on() {
+async fn partner_key_gets_only_the_permissions_the_admin_granted() {
     let h = harness(None).await;
     let partner = h.named_key("p", "partner").await;
     let family = h.named_key("f", "dashboard").await;
-    h.admin_put("/spend/plan", json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 1000, "holding": 0, "items": [] })).await;
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 500, "kept": 1000, "holding": 7, "balance_at": "2026-12-08T07:00:00+09:00",
+                "items": [{ "date": "2026-12-13", "title": "통신", "amount": 100, "kind": "info", "pay_to": "은행 1" }] }),
+    )
+    .await;
+    insert_at(&h, "2026-12-03 01:00:00", "비밀 가맹점", 4000, "커피").await;
     let day = "/spend?from=2026-12-01&to=2026-12-31";
+    let granted = |got: &Value| -> Vec<String> {
+        got["data"]["permissions"].as_array().unwrap().iter().filter(|s| s["granted"] == true).map(|s| s["id"].as_str().unwrap().to_string()).collect()
+    };
 
-    // 기본: 체크리스트만 보인다.
-    let (status, got) = h.call("get", "/spend/sections", &partner, None).await;
+    // 기본: 체크리스트 보기·승인만. 나머지 데이터 API는 403.
+    let (status, got) = h.call("get", "/spend/permissions", &partner, None).await;
     assert_eq!(status, StatusCode::OK);
-    let visible: Vec<&str> = got["data"]["sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!((visible, got["data"]["can_edit_plan"].as_bool()), (vec!["checklist"], Some(false)));
+    assert_eq!(granted(&got), vec!["checklist:read", "checklist:approve"]);
     for path in [day, "/spend/plan", "/spend/summary", "/spend/limits", "/spend/audit"] {
         let (status, _) = h.call("get", path, &partner, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
@@ -1034,22 +1042,60 @@ async fn partner_key_sees_only_the_sections_the_admin_turned_on() {
     let (status, _) = h.call("get", "/spend/checklist?from=2026-12-01&to=2026-12-31", &partner, None).await;
     assert_eq!(status, StatusCode::OK);
 
-    // 관리자가 캘린더를 켜면 그 데이터(결제·계획)만 열린다. 계획 저장은 여전히 안 된다.
-    spend::set_partner_section(&h.pool, "calendar", true).await.unwrap();
-    for (path, want) in [(day, StatusCode::OK), ("/spend/plan", StatusCode::OK), ("/spend/audit", StatusCode::FORBIDDEN), ("/spend/summary", StatusCode::FORBIDDEN)] {
+    // 캘린더만 켜면 결제·계획이 열리지만 **가맹점·카드·입금 계좌·잔액은 가려진다**.
+    spend::set_partner_permission(&h.pool, "calendar:read", true).await.unwrap();
+    let (status, got) = h.call("get", day, &partner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!((got["data"]["spends"][0]["amount"].as_i64(), got["data"]["spends"][0]["merchant"].as_str(), got["data"]["spends"][0]["card"].as_str()), (Some(4000), Some(""), Some("")));
+    let (status, got) = h.call("get", "/spend/plan", &partner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let plan = &got["data"]["plan"];
+    assert_eq!((plan["kept"].as_i64(), plan["holding"].as_i64(), plan["allowance_target"].as_i64()), (Some(0), Some(0), Some(0)));
+    assert!(plan["balance_at"].is_null() && plan["items"][0]["pay_to"].is_null());
+    assert_eq!(plan["items"][0]["title"], "통신", "일정 이름·금액은 캘린더에 필요");
+    for path in ["/spend/audit", "/spend/summary"] {
         let (status, _) = h.call("get", path, &partner, None).await;
-        assert_eq!(status, want, "{path}");
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
-    let put = h.cli.put("/spend/plan").header("Authorization", format!("Bearer {partner}")).body_json(&json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 1, "holding": 0, "items": [] })).send().await;
-    assert_eq!(put.0.status(), StatusCode::FORBIDDEN);
 
-    // 끄면 다시 막힌다. dashboard 키는 항상 전부.
-    spend::set_partner_section(&h.pool, "calendar", false).await.unwrap();
-    let (status, _) = h.call("get", day, &partner, None).await;
+    // 요약 카드·결제 내역을 켜면 각각 잔액·가맹점이 보인다.
+    spend::set_partner_permission(&h.pool, "kpi:read", true).await.unwrap();
+    spend::set_partner_permission(&h.pool, "payments:read", true).await.unwrap();
+    let (_, got) = h.call("get", day, &partner, None).await;
+    assert_eq!(got["data"]["spends"][0]["merchant"], "비밀 가맹점");
+    let (_, got) = h.call("get", "/spend/plan", &partner, None).await;
+    assert_eq!(got["data"]["plan"]["kept"], 1000);
+
+    // 계획 저장은 plan:write가 있어야 한다(기본 없음).
+    let body = json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 1, "holding": 0, "items": [] });
+    let put = h.cli.put("/spend/plan").header("Authorization", format!("Bearer {partner}")).body_json(&body).send().await;
+    assert_eq!(put.0.status(), StatusCode::FORBIDDEN);
+    spend::set_partner_permission(&h.pool, "plan:write", true).await.unwrap();
+    let put = h.cli.put("/spend/plan").header("Authorization", format!("Bearer {partner}")).body_json(&body).send().await;
+    assert_eq!(put.0.status(), StatusCode::OK);
+
+    // 출납 승인은 checklist:approve가 있어야 한다(승인자 등록과는 별개).
+    spend::set_partner_permission(&h.pool, "checklist:approve", false).await.unwrap();
+    let (status, _) = h.call("post", "/spend/checklist/approve", &partner, Some(json!({ "key": "x|2026-12-10" }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 옛 화면용 섹션 목록은 권한에서 계산되고, dashboard 키는 항상 전부.
     let (status, got) = h.call("get", "/spend/sections", &family, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(got["data"]["sections"].as_array().unwrap().iter().all(|s| s["visible"] == true));
-    let (status, _) = h.call("get", day, &family, None).await;
-    assert_eq!(status, StatusCode::OK);
+    assert!(got["data"]["sections"].as_array().unwrap().iter().all(|s| s["visible"] == true) && got["data"]["can_edit_plan"] == true);
+    let (_, got) = h.call("get", "/spend/sections", &partner, None).await;
+    let vis: Vec<&str> = got["data"]["sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(vis, vec!["kpi", "calendar", "payments", "checklist"]);
+}
+
+#[tokio::test]
+async fn legacy_partner_sections_are_read_as_permissions() {
+    let h = harness(None).await;
+    query("INSERT INTO spend_meta (key, value) VALUES ('partner_sections', ?)")
+        .bind(r#"{"calendar":true,"checklist":true,"kpi":false}"#)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let got: Vec<&str> = spend::partner_permissions(&h.pool).await.unwrap().into_iter().filter(|(_, _, v)| *v).map(|(i, _, _)| i).collect();
+    assert_eq!(got, vec!["calendar:read", "checklist:read", "checklist:approve"]);
 }

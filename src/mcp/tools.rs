@@ -168,11 +168,11 @@ pub struct RevokeApiKeyArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SetPartnerSectionArgs {
-    /// 섹션 id: kpi(요약 카드)·calendar(소비 캘린더)·analysis(분석)·payments(결제 내역)·checklist(출납 체크리스트)·history(변경 기록)
-    pub section: String,
-    /// true면 파트너에게 보이고 false면 숨긴다.
-    pub visible: bool,
+pub struct SetPartnerPermissionArgs {
+    /// 권한: kpi:read · calendar:read · analysis:read · payments:read · checklist:read · checklist:approve · history:read · plan:write (동작을 빼면 :read)
+    pub permission: String,
+    /// true면 부여하고 false면 거둔다.
+    pub granted: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -783,39 +783,39 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "파트너(`partner` 역할 키, 예: 와이프)가 볼 수 있는 대시보드 섹션의 켜짐 상태를 돌려준다. 섹션 id: kpi(요약 카드)·calendar(소비 캘린더)·analysis(분석)·payments(결제 내역)·checklist(출납 체크리스트)·history(변경 기록). 관리자는 항상 전부 본다.",
+        description = "파트너(`partner` 역할 키, 예: 와이프)에게 부여된 권한 목록을 돌려준다. 권한은 자원:동작 — kpi:read(요약 카드)·calendar:read(소비 캘린더)·analysis:read(분석)·payments:read(결제 내역, 가맹점·카드 포함)·checklist:read(체크리스트 보기)·checklist:approve(출납 승인)·history:read(변경 기록)·plan:write(돈 계획 저장). 관리자는 항상 전부 가진다.",
         annotations(read_only_hint = true)
     )]
-    async fn list_partner_sections(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
+    async fn list_partner_permissions(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
         if let Err(result) = user_of(&parts) {
             return Ok(result);
         }
-        let rows = spend::partner_sections(&self.state.db).await.map_err(internal)?;
-        let sections: Vec<_> = rows.into_iter().map(|(id, label, visible)| serde_json::json!({ "id": id, "label": label, "visible": visible })).collect();
-        Ok(ok_json(serde_json::json!({ "partner_sections": sections })))
+        let rows = spend::partner_permissions(&self.state.db).await.map_err(internal)?;
+        let permissions: Vec<_> = rows.into_iter().map(|(id, label, granted)| serde_json::json!({ "id": id, "label": label, "granted": granted })).collect();
+        Ok(ok_json(serde_json::json!({ "partner_permissions": permissions })))
     }
 
     #[tool(
-        description = "파트너(`partner` 역할 키)에게 대시보드 섹션 하나를 보이게(visible=true) 하거나 숨긴다(false). 화면에서 메뉴·블록이 사라지고 서버도 그 섹션의 데이터 요청을 403으로 막는다. section 은 kpi·calendar·analysis·payments·checklist·history 중 하나. 이전 값을 돌려준다. 사용자가 어떤 섹션을 켜거나 끄라고 분명히 말했을 때만 쓴다.",
+        description = "파트너(`partner` 역할 키)에게 권한 하나를 주거나(granted=true) 거둔다(false). 화면에서 메뉴·블록이 나타나거나 사라지고 서버도 그 데이터 요청을 403으로 막는다. permission 은 kpi:read·calendar:read·analysis:read·payments:read·checklist:read·checklist:approve·history:read·plan:write 중 하나(동작을 빼고 calendar 처럼 보내면 :read). 이전 값을 돌려준다. 사용자가 어떤 권한을 주거나 거두라고 분명히 말했을 때만 쓴다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
     )]
-    async fn set_partner_section(
+    async fn set_partner_permission(
         &self,
         Extension(parts): Extension<Parts>,
-        Parameters(args): Parameters<SetPartnerSectionArgs>,
+        Parameters(args): Parameters<SetPartnerPermissionArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let user = match user_of(&parts) {
             Ok(user) => user,
             Err(result) => return Ok(result),
         };
-        let id = args.section.trim();
-        let Some(label) = spend::section_label(id) else {
-            return Ok(fail("section 은 kpi, calendar, analysis, payments, checklist, history 중 하나여야 합니다."));
+        let Some(id) = spend::normalize_permission(&args.permission) else {
+            return Ok(fail("permission 은 kpi:read, calendar:read, analysis:read, payments:read, checklist:read, checklist:approve, history:read, plan:write 중 하나여야 합니다."));
         };
-        let before = spend::set_partner_section(&self.state.db, id, args.visible).await.map_err(internal)?;
+        let label = spend::permission_label(id).unwrap_or(id);
+        let before = spend::set_partner_permission(&self.state.db, id, args.granted).await.map_err(internal)?;
         let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
-        spend::audit(&self.state.db, &format!("MCP {actor}"), "파트너 섹션 변경", &format!("{label}: {}", if args.visible { "보임" } else { "숨김" })).await;
-        Ok(ok_json(serde_json::json!({ "section": id, "label": label, "visible": args.visible, "previous": before })))
+        spend::audit(&self.state.db, &format!("MCP {actor}"), "파트너 권한 변경", &format!("{label}: {}", if args.granted { "허용" } else { "거둠" })).await;
+        Ok(ok_json(serde_json::json!({ "permission": id, "label": label, "granted": args.granted, "previous": before })))
     }
 
     #[tool(
