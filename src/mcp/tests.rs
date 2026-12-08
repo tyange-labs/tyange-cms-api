@@ -1382,18 +1382,24 @@ async fn partner_permission_tools_grant_and_revoke_and_log_it() {
     assert!(!is_error, "{text}");
     assert_eq!(granted(&text), vec!["checklist:read", "checklist:approve"], "처음엔 체크리스트 보기·승인만");
 
-    // 동작을 빼면 :read
+    // `calendar`는 캘린더 층 권한 다섯 개 전부
     let (is_error, text) = h.call(&access, "set_partner_permission", json!({ "permission": "calendar", "granted": true })).await;
     assert!(!is_error, "{text}");
     let out: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!((out["permission"].as_str(), out["previous"].as_bool()), (Some("calendar:read"), Some(false)));
+    assert_eq!(out["changed"].as_array().unwrap().len(), 5);
+    // 원리금 층만 거둔다
+    h.call(&access, "set_partner_permission", json!({ "permission": "calendar:loan", "granted": false })).await;
+    // 동작을 빼면 :read
+    let (_, text) = h.call(&access, "set_partner_permission", json!({ "permission": "analysis", "granted": true })).await;
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["changed"][0]["permission"], "analysis:read");
 
     let (is_error, _) = h.call(&access, "set_partner_permission", json!({ "permission": "nope", "granted": true })).await;
     assert!(is_error, "모르는 권한은 거절");
 
     h.call(&access, "set_partner_permission", json!({ "permission": "checklist:approve", "granted": false })).await;
     let (_, text) = h.call(&access, "list_partner_permissions", json!({})).await;
-    assert_eq!(granted(&text), vec!["calendar:read", "checklist:read"]);
+    assert_eq!(granted(&text), vec!["calendar:spend", "calendar:income", "calendar:fixed", "calendar:card", "analysis:read", "checklist:read"]);
 
     let (action, summary): (String, String) =
         sqlx::query_as("SELECT action, summary FROM spend_audit ORDER BY audit_id DESC LIMIT 1").fetch_one(&h.pool).await.unwrap();

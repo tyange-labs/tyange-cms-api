@@ -370,6 +370,23 @@ fn amount_text(value: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// 일정이 캘린더의 어느 층인지(화면 `layerOfItem`과 같은 규칙): 지정한 `layer` → 입금=income, 알림=loan, '카드'가 든 지출=card, 나머지 지출=fixed.
+fn item_layer(item: &PlanItem) -> &'static str {
+    match item.layer.as_deref() {
+        Some("income") => return "income",
+        Some("loan") => return "loan",
+        Some("fixed") => return "fixed",
+        Some("card") => return "card",
+        _ => {}
+    }
+    match item.kind.as_str() {
+        "income" => "income",
+        "info" => "loan",
+        _ if item.title.contains("카드") => "card",
+        _ => "fixed",
+    }
+}
+
 impl SpendApi {
     /// 관리자·`dashboard` 키는 항상 통과. `partner` 키는 `any_of` 권한 중 하나라도 부여돼 있어야 통과. 그 밖의 역할은 403.
     async fn require(&self, user: &AuthenticatedUser, any_of: &[&str]) -> poem::Result<()> {
@@ -490,8 +507,9 @@ impl SpendApi {
         to: Query<String>,
         limit: Query<Option<i64>>,
     ) -> poem::Result<Json<ApiResponse<SpendList>>> {
-        self.require(&guard.0, &["kpi:read", "calendar:read", "analysis:read", "payments:read"]).await?;
+        self.require(&guard.0, &["kpi:read", "calendar:spend", "analysis:read", "payments:read"]).await?;
         let full = self.has(&guard.0, "payments:read").await?;
+        let detail = full || self.has(&guard.0, "analysis:read").await?;
         let (Some(from_utc), Some(to_utc)) = (spend::kst_day_start_utc(&from.0), spend::kst_day_start_utc(&to.0)) else {
             return Err(bad_request("from·to 는 YYYY-MM-DD 여야 합니다."));
         };
@@ -500,18 +518,30 @@ impl SpendApi {
         }
         let limit = limit.0.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
         let rows = spend::list_range(&self.state.db, &from_utc, &to_utc, limit).await.map_err(db_error)?;
-        let spends = rows
-            .into_iter()
-            .map(|r| SpendItem {
-                spend_id: r.spend_id,
-                spent_at: spend::kst_iso(&r.spent_at),
-                // 결제 내역 권한이 없으면 가맹점·카드는 가린다(금액·시각·분류는 요약·캘린더·분석에 필요하다).
-                merchant: if full { r.merchant } else { String::new() },
-                amount: r.amount,
-                card: if full { r.card } else { String::new() },
-                category: r.category,
-            })
-            .collect();
+        let spends: Vec<SpendItem> = if detail {
+            rows.into_iter()
+                .map(|r| SpendItem {
+                    spend_id: r.spend_id,
+                    spent_at: spend::kst_iso(&r.spent_at),
+                    // 결제 내역 권한이 없으면 가맹점·카드는 가린다(금액·시각·분류는 분석 등에 필요하다).
+                    merchant: if full { r.merchant } else { String::new() },
+                    amount: r.amount,
+                    card: if full { r.card } else { String::new() },
+                    category: r.category,
+                })
+                .collect()
+        } else {
+            // 분석·결제 내역 권한이 없으면(캘린더·요약 카드만) 건별 시각·카테고리를 주지 않고 **날짜별 합계 한 줄**로 합친다.
+            let mut by_day: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+            for r in rows {
+                *by_day.entry(spend::kst_iso(&r.spent_at)[..10].to_string()).or_insert(0) += r.amount;
+            }
+            by_day
+                .into_iter()
+                .rev()
+                .map(|(day, amount)| SpendItem { spend_id: 0, spent_at: format!("{day}T12:00:00+09:00"), merchant: String::new(), amount, card: String::new(), category: String::new() })
+                .collect()
+        };
         Ok(Json(ApiResponse { status: true, data: Some(SpendList { spends }), message: None }))
     }
 
@@ -531,7 +561,7 @@ impl SpendApi {
     /// 저장된 돈 계획. 아직 없으면 `plan: null`. 관리자·대시보드 키 전용.
     #[oai(path = "/spend/plan", method = "get")]
     async fn get_plan(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<PlanBody>>> {
-        self.require(&guard.0, &["kpi:read", "calendar:read", "plan:write"]).await?;
+        self.require(&guard.0, &["kpi:read", "calendar:spend", "calendar:income", "calendar:loan", "calendar:fixed", "calendar:card", "plan:write"]).await?;
         spend::expire_target(&self.state.db, Utc::now()).await.map_err(db_error)?;
         let mut plan = match spend::plan_json(&self.state.db).await.map_err(db_error)? {
             Some(json) => serde_json::from_str::<Plan>(&json).ok(),
@@ -544,6 +574,15 @@ impl SpendApi {
                     item.pay_to = None;
                 }
                 if !self.has(&guard.0, "kpi:read").await? && !self.has(&guard.0, "plan:write").await? {
+                    // 잔액 계산이 필요 없는 키(캘린더만)는 **허용된 캘린더 층의 일정만** 받는다.
+                    let allowed: Vec<&str> = spend::partner_permissions(&self.state.db)
+                        .await
+                        .map_err(db_error)?
+                        .into_iter()
+                        .filter(|(id, _, v)| *v && id.starts_with("calendar:"))
+                        .map(|(id, _, _)| id)
+                        .collect();
+                    p.items.retain(|i| allowed.contains(&format!("calendar:{}", item_layer(i)).as_str()));
                     p.kept = 0;
                     p.holding = 0;
                     p.allowance_target = 0;
@@ -650,9 +689,14 @@ impl SpendApi {
         let all = user.role != "partner";
         let rows = spend::partner_permissions(&self.state.db).await.map_err(db_error)?;
         let on = |p: &str| all || rows.iter().any(|(id, _, v)| *id == p && *v);
-        let sections = [("kpi", "kpi:read"), ("calendar", "calendar:read"), ("analysis", "analysis:read"), ("payments", "payments:read"), ("checklist", "checklist:read"), ("history", "history:read")]
+        let sections = [("kpi", "kpi:read"), ("calendar", "calendar:loan"), ("analysis", "analysis:read"), ("payments", "payments:read"), ("checklist", "checklist:read"), ("history", "history:read")]
             .into_iter()
-            .map(|(id, perm)| SectionItem { id: id.to_string(), label: spend::permission_label(perm).unwrap_or(id).to_string(), visible: on(perm) })
+            .map(|(id, perm)| SectionItem {
+                id: id.to_string(),
+                label: spend::permission_label(perm).unwrap_or(id).to_string(),
+                // 캘린더는 층 권한 중 하나라도 있으면 보인다.
+                visible: if id == "calendar" { spend::CALENDAR_PERMISSIONS.iter().any(|c| on(c)) } else { on(perm) },
+            })
             .collect();
         Ok(Json(ApiResponse { status: true, data: Some(SectionList { role: user.role.clone(), sections, can_edit_plan: on("plan:write") }), message: None }))
     }

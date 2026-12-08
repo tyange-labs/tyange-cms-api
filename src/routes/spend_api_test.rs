@@ -1043,21 +1043,26 @@ async fn partner_key_gets_only_the_permissions_the_admin_granted() {
     assert_eq!(status, StatusCode::OK);
 
     // 캘린더만 켜면 결제·계획이 열리지만 **가맹점·카드·입금 계좌·잔액은 가려진다**.
-    spend::set_partner_permission(&h.pool, "calendar:read", true).await.unwrap();
+    spend::set_partner_permission(&h.pool, "calendar:spend", true).await.unwrap();
     let (status, got) = h.call("get", day, &partner, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!((got["data"]["spends"][0]["amount"].as_i64(), got["data"]["spends"][0]["merchant"].as_str(), got["data"]["spends"][0]["card"].as_str()), (Some(4000), Some(""), Some("")));
+    let first = &got["data"]["spends"][0];
+    assert_eq!((first["amount"].as_i64(), first["merchant"].as_str(), first["card"].as_str(), first["category"].as_str(), first["spend_id"].as_i64()), (Some(4000), Some(""), Some(""), Some(""), Some(0)), "캘린더만 있으면 날짜별 합계 한 줄");
     let (status, got) = h.call("get", "/spend/plan", &partner, None).await;
     assert_eq!(status, StatusCode::OK);
     let plan = &got["data"]["plan"];
     assert_eq!((plan["kept"].as_i64(), plan["holding"].as_i64(), plan["allowance_target"].as_i64()), (Some(0), Some(0), Some(0)));
     assert!(plan["balance_at"].is_null() && plan["items"][0]["pay_to"].is_null());
-    assert_eq!(plan["items"][0]["title"], "통신", "일정 이름·금액은 캘린더에 필요");
+    assert_eq!(plan["items"].as_array().unwrap().len(), 0, "원리금(알림) 층 권한이 없으면 그 일정은 빠진다");
     for path in ["/spend/audit", "/spend/summary"] {
         let (status, _) = h.call("get", path, &partner, None).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
     }
 
+    // 분석을 켜면 건별(카테고리 포함)이 보이되 가맹점은 여전히 가려진다.
+    spend::set_partner_permission(&h.pool, "analysis:read", true).await.unwrap();
+    let (_, got) = h.call("get", day, &partner, None).await;
+    assert_eq!((got["data"]["spends"][0]["category"].as_str(), got["data"]["spends"][0]["merchant"].as_str()), (Some("커피"), Some("")));
     // 요약 카드·결제 내역을 켜면 각각 잔액·가맹점이 보인다.
     spend::set_partner_permission(&h.pool, "kpi:read", true).await.unwrap();
     spend::set_partner_permission(&h.pool, "payments:read", true).await.unwrap();
@@ -1085,7 +1090,7 @@ async fn partner_key_gets_only_the_permissions_the_admin_granted() {
     assert!(got["data"]["sections"].as_array().unwrap().iter().all(|s| s["visible"] == true) && got["data"]["can_edit_plan"] == true);
     let (_, got) = h.call("get", "/spend/sections", &partner, None).await;
     let vis: Vec<&str> = got["data"]["sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
-    assert_eq!(vis, vec!["kpi", "calendar", "payments", "checklist"]);
+    assert_eq!(vis, vec!["kpi", "calendar", "analysis", "payments", "checklist"]);
 }
 
 #[tokio::test]
@@ -1097,5 +1102,37 @@ async fn legacy_partner_sections_are_read_as_permissions() {
         .await
         .unwrap();
     let got: Vec<&str> = spend::partner_permissions(&h.pool).await.unwrap().into_iter().filter(|(_, _, v)| *v).map(|(i, _, _)| i).collect();
-    assert_eq!(got, vec!["calendar:read", "checklist:read", "checklist:approve"]);
+    assert_eq!(got, vec!["calendar:spend", "calendar:income", "calendar:loan", "calendar:fixed", "calendar:card", "checklist:read", "checklist:approve"]);
+}
+
+#[tokio::test]
+async fn partner_with_only_the_loan_layer_sees_only_loan_items_and_no_spending() {
+    let h = harness(None).await;
+    let partner = h.named_key("p", "partner").await;
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 1000, "holding": 0, "items": [
+            { "date": "2026-12-01", "title": "원리금 가", "amount": 300, "kind": "info", "repeat": "monthly", "pay_to": "은행 1" },
+            { "date": "2026-12-05", "title": "월급", "amount": 9000, "kind": "income", "repeat": "monthly" },
+            { "date": "2026-12-15", "title": "A카드 대금", "amount": -500, "kind": "expense" },
+            { "date": "2026-12-20", "title": "통신", "amount": 100, "kind": "info", "layer": "fixed" } ] }),
+    )
+    .await;
+    insert_at(&h, "2026-12-03 01:00:00", "비밀 가맹점", 4000, "커피").await;
+    spend::set_partner_permission(&h.pool, "calendar:loan", true).await.unwrap();
+
+    // 지출은 아예 못 받는다.
+    let (status, _) = h.call("get", "/spend?from=2026-12-01&to=2026-12-31", &partner, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 계획은 원리금 층 일정만(layer로 고정비용이라 지정한 알림 일정은 빠진다), 계좌·잔액 없음.
+    let (status, got) = h.call("get", "/spend/plan", &partner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let items = got["data"]["plan"]["items"].as_array().unwrap();
+    assert_eq!(items.iter().map(|i| i["title"].as_str().unwrap()).collect::<Vec<_>>(), vec!["원리금 가"]);
+    assert!(items[0]["pay_to"].is_null());
+    assert_eq!(got["data"]["plan"]["kept"], 0);
+    // 옛 섹션 목록에서 캘린더는 보이고 그 밖은 체크리스트뿐
+    let (_, got) = h.call("get", "/spend/sections", &partner, None).await;
+    let vis: Vec<&str> = got["data"]["sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(vis, vec!["calendar", "checklist"]);
 }

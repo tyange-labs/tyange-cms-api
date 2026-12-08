@@ -783,7 +783,7 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "파트너(`partner` 역할 키, 예: 와이프)에게 부여된 권한 목록을 돌려준다. 권한은 자원:동작 — kpi:read(요약 카드)·calendar:read(소비 캘린더)·analysis:read(분석)·payments:read(결제 내역, 가맹점·카드 포함)·checklist:read(체크리스트 보기)·checklist:approve(출납 승인)·history:read(변경 기록)·plan:write(돈 계획 저장). 관리자는 항상 전부 가진다.",
+        description = "파트너(`partner` 역할 키, 예: 와이프)에게 부여된 권한 목록을 돌려준다. 권한은 자원:동작 — kpi:read(요약 카드)·캘린더 층별 calendar:spend(지출 합계)/calendar:income(수입)/calendar:loan(원리금)/calendar:fixed(고정비용)/calendar:card(카드대금)·analysis:read(분석)·payments:read(결제 내역, 가맹점·카드 포함)·checklist:read(체크리스트 보기)·checklist:approve(출납 승인)·history:read(변경 기록)·plan:write(돈 계획 저장). 관리자는 항상 전부 가진다.",
         annotations(read_only_hint = true)
     )]
     async fn list_partner_permissions(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
@@ -796,7 +796,7 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "파트너(`partner` 역할 키)에게 권한 하나를 주거나(granted=true) 거둔다(false). 화면에서 메뉴·블록이 나타나거나 사라지고 서버도 그 데이터 요청을 403으로 막는다. permission 은 kpi:read·calendar:read·analysis:read·payments:read·checklist:read·checklist:approve·history:read·plan:write 중 하나(동작을 빼고 calendar 처럼 보내면 :read). 이전 값을 돌려준다. 사용자가 어떤 권한을 주거나 거두라고 분명히 말했을 때만 쓴다.",
+        description = "파트너(`partner` 역할 키)에게 권한 하나를 주거나(granted=true) 거둔다(false). 화면에서 메뉴·블록이 나타나거나 사라지고 서버도 그 데이터 요청을 403으로 막는다. permission 은 kpi:read·calendar:spend·calendar:income·calendar:loan·calendar:fixed·calendar:card·analysis:read·payments:read·checklist:read·checklist:approve·history:read·plan:write 중 하나다. `calendar`(또는 calendar:all)는 캘린더 층 다섯 개 전부, `원리금만`처럼 일부만 열려면 calendar:loan 처럼 층 권한을 하나씩. 이전 값을 돌려준다. 사용자가 어떤 권한을 주거나 거두라고 분명히 말했을 때만 쓴다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
     )]
     async fn set_partner_permission(
@@ -808,14 +808,19 @@ impl CmsTools {
             Ok(user) => user,
             Err(result) => return Ok(result),
         };
-        let Some(id) = spend::normalize_permission(&args.permission) else {
-            return Ok(fail("permission 은 kpi:read, calendar:read, analysis:read, payments:read, checklist:read, checklist:approve, history:read, plan:write 중 하나여야 합니다."));
-        };
-        let label = spend::permission_label(id).unwrap_or(id);
-        let before = spend::set_partner_permission(&self.state.db, id, args.granted).await.map_err(internal)?;
+        let ids = spend::expand_permission(&args.permission);
+        if ids.is_empty() {
+            return Ok(fail("permission 은 kpi:read, calendar:spend/income/loan/fixed/card(또는 calendar 전체), analysis:read, payments:read, checklist:read, checklist:approve, history:read, plan:write 중 하나여야 합니다."));
+        }
+        let mut changes = Vec::new();
+        for id in &ids {
+            let before = spend::set_partner_permission(&self.state.db, id, args.granted).await.map_err(internal)?;
+            changes.push(serde_json::json!({ "permission": id, "label": spend::permission_label(id).unwrap_or(id), "previous": before }));
+        }
         let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
-        spend::audit(&self.state.db, &format!("MCP {actor}"), "파트너 권한 변경", &format!("{label}: {}", if args.granted { "허용" } else { "거둠" })).await;
-        Ok(ok_json(serde_json::json!({ "permission": id, "label": label, "granted": args.granted, "previous": before })))
+        let names: Vec<&str> = ids.iter().map(|i| spend::permission_label(i).unwrap_or(i)).collect();
+        spend::audit(&self.state.db, &format!("MCP {actor}"), "파트너 권한 변경", &format!("{}: {}", names.join(", "), if args.granted { "허용" } else { "거둠" })).await;
+        Ok(ok_json(serde_json::json!({ "granted": args.granted, "changed": changes })))
     }
 
     #[tool(
