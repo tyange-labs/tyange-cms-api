@@ -292,6 +292,15 @@ pub fn parse_amount(raw: &str) -> Option<i64> {
     digits.parse::<i64>().ok().filter(|n| *n > 0)
 }
 
+/// 취소·환불을 담는 부호 있는 금액. 맨 앞이 `-`(또는 `−`·`–`)면 음수(취소), 아니면 `parse_amount`와 같다.
+/// 예: "-3,000원" → -3000, "3,000원" → 3000. 숫자가 없거나 0이면 `None`.
+pub fn parse_signed_amount(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim_start();
+    let negative = trimmed.starts_with(['-', '−', '–']);
+    let magnitude = parse_amount(trimmed)?;
+    Some(if negative { -magnitude } else { magnitude })
+}
+
 /// 가맹점명에 키워드가 포함(대소문자 무시)되는 규칙 중 **가장 긴 키워드**의 카테고리. 없으면 `기타`.
 /// 길이가 같으면 먼저 등록된(앞선) 규칙.
 pub fn classify(merchant: &str, rules: &[(String, String)]) -> String {
@@ -384,10 +393,14 @@ pub struct AlertInput<'a> {
 /// 알림 문구. 한도 80% 이상이면 `⚠️ 한도 임박`, 한도 이상이면 `🚨 한도 초과!`를 붙인다.
 pub fn build_message(input: &AlertInput) -> String {
     let lvl = input.month_limit.map_or(Level::Normal, |l| level(input.month_total, l));
-    let prefix = match lvl {
-        Level::Over => "🚨 한도 초과! ",
-        Level::Warn => "⚠️ 한도 임박 ",
-        Level::Normal => "",
+    let prefix = if input.amount < 0 {
+        "↩️ 취소 " // 취소·환불은 한도 경고 대신 취소로 표시한다
+    } else {
+        match lvl {
+            Level::Over => "🚨 한도 초과! ",
+            Level::Warn => "⚠️ 한도 임박 ",
+            Level::Normal => "",
+        }
     };
     let span = if input.period_budget { "이번 기간" } else { "이번 달" };
     let month_line = match input.month_limit {
@@ -1276,6 +1289,33 @@ mod tests {
         assert_eq!(level(10, 0), Level::Normal);
         assert_eq!(percent(82_000, 100_000), 82);
         assert_eq!(percent(99_999, 100_000), 99);
+    }
+
+    #[test]
+    fn signed_amounts_mark_cancellations() {
+        assert_eq!(parse_signed_amount("-3,000원"), Some(-3000));
+        assert_eq!(parse_signed_amount("  −12,500"), Some(-12500));
+        assert_eq!(parse_signed_amount("3,000원"), Some(3000));
+        assert_eq!(parse_signed_amount("-0"), None);
+        assert_eq!(parse_signed_amount("-"), None);
+        assert_eq!(parse_signed_amount("취소"), None);
+    }
+
+    #[test]
+    fn cancel_message_is_marked_and_skips_limit_warnings() {
+        let input = AlertInput {
+            category: "커피",
+            amount: -3_000,
+            merchant: "매머드익스프레스",
+            month_total: 90_000,
+            month_limit: Some(100_000),
+            week_total: 10_000,
+            period_budget: false,
+            balance: None,
+        };
+        let msg = build_message(&input);
+        assert!(msg.starts_with("↩️ 취소 커피 -3,000원 (매머드익스프레스)"), "{msg}");
+        assert!(!msg.contains("한도 임박"));
     }
 
     #[test]
