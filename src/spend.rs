@@ -1605,6 +1605,42 @@ pub async fn set_approval(pool: &SqlitePool, check_key: &str, actor: &str, appro
     Ok(())
 }
 
+
+// ───────────── 파트너에게 보이는 섹션 ─────────────
+// 관리자(admin)·`dashboard` 키는 전부 본다. `partner` 키는 관리자가 켠 섹션만 본다(화면은 숨기고, 서버도 그 섹션의 데이터 API를 막는다).
+// 켜짐 상태는 `spend_meta`의 `partner_sections`(JSON {"섹션 id": true/false})에 저장한다. 없는 섹션은 기본값을 쓴다 — 처음엔 체크리스트만 켜짐.
+
+/// (id, 이름, 기본 켜짐). id는 화면·MCP·API가 함께 쓰는 고정 값이다.
+pub const SECTIONS: [(&str, &str, bool); 6] = [
+    ("kpi", "대시보드 요약 카드(잔액·목표·지출)", false),
+    ("calendar", "소비 캘린더", false),
+    ("analysis", "분석(일별 지출·카테고리)", false),
+    ("payments", "결제 내역", false),
+    ("checklist", "출납 체크리스트", true),
+    ("history", "변경 기록(설정)", false),
+];
+
+pub fn section_label(id: &str) -> Option<&'static str> {
+    SECTIONS.iter().find(|(i, _, _)| *i == id).map(|(_, l, _)| *l)
+}
+
+/// 파트너에게 켜진 섹션 id 목록(고정 순서).
+pub async fn partner_sections(pool: &SqlitePool) -> sqlx::Result<Vec<(&'static str, &'static str, bool)>> {
+    let json: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'partner_sections'").fetch_optional(pool).await?;
+    let saved: std::collections::HashMap<String, bool> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    Ok(SECTIONS.iter().map(|(id, label, default)| (*id, *label, saved.get(*id).copied().unwrap_or(*default))).collect())
+}
+
+/// 섹션 하나를 켜거나 끈다. 모르는 id면 None, 아니면 이전 값.
+pub async fn set_partner_section(pool: &SqlitePool, id: &str, visible: bool) -> sqlx::Result<Option<bool>> {
+    let current = partner_sections(pool).await?;
+    let Some(before) = current.iter().find(|(i, _, _)| *i == id).map(|(_, _, v)| *v) else { return Ok(None) };
+    let map: std::collections::BTreeMap<String, bool> = current.iter().map(|(i, _, v)| (i.to_string(), if *i == id { visible } else { *v })).collect();
+    let json = serde_json::to_string(&map).unwrap_or_default();
+    query("INSERT INTO spend_meta (key, value) VALUES ('partner_sections', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(json).execute(pool).await?;
+    Ok(Some(before))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

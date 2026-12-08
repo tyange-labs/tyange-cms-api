@@ -1013,3 +1013,43 @@ async fn plan_item_layer_is_kept_and_validated() {
     let (status, _) = h.admin_put("/spend/plan", plan("nope")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn partner_key_sees_only_the_sections_the_admin_turned_on() {
+    let h = harness(None).await;
+    let partner = h.named_key("p", "partner").await;
+    let family = h.named_key("f", "dashboard").await;
+    h.admin_put("/spend/plan", json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 1000, "holding": 0, "items": [] })).await;
+    let day = "/spend?from=2026-12-01&to=2026-12-31";
+
+    // 기본: 체크리스트만 보인다.
+    let (status, got) = h.call("get", "/spend/sections", &partner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let visible: Vec<&str> = got["data"]["sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!((visible, got["data"]["can_edit_plan"].as_bool()), (vec!["checklist"], Some(false)));
+    for path in [day, "/spend/plan", "/spend/summary", "/spend/limits", "/spend/audit"] {
+        let (status, _) = h.call("get", path, &partner, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (status, _) = h.call("get", "/spend/checklist?from=2026-12-01&to=2026-12-31", &partner, None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 관리자가 캘린더를 켜면 그 데이터(결제·계획)만 열린다. 계획 저장은 여전히 안 된다.
+    spend::set_partner_section(&h.pool, "calendar", true).await.unwrap();
+    for (path, want) in [(day, StatusCode::OK), ("/spend/plan", StatusCode::OK), ("/spend/audit", StatusCode::FORBIDDEN), ("/spend/summary", StatusCode::FORBIDDEN)] {
+        let (status, _) = h.call("get", path, &partner, None).await;
+        assert_eq!(status, want, "{path}");
+    }
+    let put = h.cli.put("/spend/plan").header("Authorization", format!("Bearer {partner}")).body_json(&json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 1, "holding": 0, "items": [] })).send().await;
+    assert_eq!(put.0.status(), StatusCode::FORBIDDEN);
+
+    // 끄면 다시 막힌다. dashboard 키는 항상 전부.
+    spend::set_partner_section(&h.pool, "calendar", false).await.unwrap();
+    let (status, _) = h.call("get", day, &partner, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, got) = h.call("get", "/spend/sections", &family, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(got["data"]["sections"].as_array().unwrap().iter().all(|s| s["visible"] == true));
+    let (status, _) = h.call("get", day, &family, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
