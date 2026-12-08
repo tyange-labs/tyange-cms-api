@@ -881,7 +881,7 @@ async fn due_reminders_are_sent_once_and_retried_when_telegram_fails() {
     // 다음 날 아침엔 1일 전 알림이 간다("내일").
     let next = chrono::DateTime::parse_from_rfc3339("2026-12-09T09:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
     assert_eq!(spend::send_due_reminders(&h.pool, &telegram, next).await.unwrap(), 1);
-    assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("— 내일"));
+    assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("12/10(목) 기업은행"));
     // 그 다음 날(출금 당일)에는 보낼 게 없다.
     let day = chrono::DateTime::parse_from_rfc3339("2026-12-10T09:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
     assert_eq!(spend::send_due_reminders(&h.pool, &telegram, day).await.unwrap(), 0);
