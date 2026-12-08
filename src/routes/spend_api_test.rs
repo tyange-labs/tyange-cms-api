@@ -1000,3 +1000,16 @@ async fn target_turns_off_after_the_period_end_in_korean_time() {
     // 이미 꺼져 있으면 아무것도 하지 않는다
     assert!(!spend::expire_target(&h.pool, at("2026-12-11T00:00:00+09:00")).await.unwrap());
 }
+
+#[tokio::test]
+async fn plan_item_layer_is_kept_and_validated() {
+    let h = harness(None).await;
+    let plan = |layer: &str| json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [
+        { "date": "2026-12-13", "title": "통신", "amount": 1000, "kind": "info", "repeat": "monthly", "layer": layer } ] });
+    let (status, _) = h.admin_put("/spend/plan", plan("fixed")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["items"][0]["layer"], "fixed");
+    let (status, _) = h.admin_put("/spend/plan", plan("nope")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
