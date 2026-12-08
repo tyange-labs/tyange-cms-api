@@ -970,3 +970,33 @@ async fn checklist_is_confirmed_only_when_every_approver_approves() {
     let (_, got) = h.call("get", list, &a, None).await;
     assert_eq!((got["data"]["items"][0]["confirmed"].as_bool(), got["data"]["items"][0]["approved_by_me"].as_bool()), (Some(false), Some(false)));
 }
+
+#[tokio::test]
+async fn target_turns_off_after_the_period_end_in_korean_time() {
+    let h = harness(None).await;
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    // 실제 시계로 읽는 조회: 종료일이 한참 지난 계획은 읽을 때 꺼진다.
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 400000, "kept": 1000, "holding": 0, "items": [], "period_start": "2020-01-10", "period_end": "2020-02-09" }),
+    )
+    .await;
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["allowance_target"], 0);
+    // 다시 켠 뒤 시계를 맞춰 확인
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 400000, "kept": 1000, "holding": 0, "items": [], "period_start": "2026-11-10", "period_end": "2026-12-09" }),
+    )
+    .await;
+    assert!(!spend::expire_target(&h.pool, at("2026-12-09T23:59:00+09:00")).await.unwrap());
+    assert!(spend::expire_target(&h.pool, at("2026-12-10T00:00:00+09:00")).await.unwrap());
+    let json = spend::plan_json(&h.pool).await.unwrap().unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!((v["allowance_target"].as_i64(), v["kept"].as_i64()), (Some(0), Some(1000)), "목표만 끄고 나머지는 그대로");
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_audit WHERE action = '목표 잔액 끔'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 2, "실제 시계 조회에서 한 번, 시계를 맞춘 확인에서 한 번");
+    // 이미 꺼져 있으면 아무것도 하지 않는다
+    assert!(!spend::expire_target(&h.pool, at("2026-12-11T00:00:00+09:00")).await.unwrap());
+}

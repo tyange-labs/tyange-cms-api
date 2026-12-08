@@ -468,6 +468,7 @@ impl SpendApi {
     #[oai(path = "/spend/plan", method = "get")]
     async fn get_plan(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<PlanBody>>> {
         ensure_dashboard(&guard.0)?;
+        spend::expire_target(&self.state.db, Utc::now()).await.map_err(db_error)?;
         let plan = match spend::plan_json(&self.state.db).await.map_err(db_error)? {
             Some(json) => serde_json::from_str::<Plan>(&json).ok(),
             None => None,
