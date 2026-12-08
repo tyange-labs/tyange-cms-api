@@ -784,3 +784,32 @@ async fn set_limit_switches_between_fixed_percent_and_none() {
     assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), None);
     assert_eq!(spend::percent_limit(1_012_000, 10), 101_200);
 }
+
+#[tokio::test]
+async fn a_negative_amount_records_a_cancellation_that_reduces_totals() {
+    let (base, sent) = fake_telegram(true).await;
+    let h = harness(Some(Telegram::new("SECRET".into(), "42".into(), base))).await;
+    let key = h.create_key("spend").await;
+
+    let (_, body) = h.spend(&key, json!({ "merchant": "매머드익스프레스 구로", "amount": "3,000원" })).await;
+    assert_eq!(body["data"]["month_total"], 3000);
+
+    let (status, body) = h.spend(&key, json!({ "merchant": "매머드익스프레스 구로", "amount": "-3,000원" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = &body["data"];
+    assert_eq!(data["amount"], -3000);
+    assert_eq!(data["category"], "커피", "취소도 같은 가맹점이라 같은 카테고리");
+    assert_eq!(data["month_total"], 0, "취소가 이번 달 누적에서 빠진다");
+    assert_eq!(data["level"], "normal");
+    let message = data["message"].as_str().unwrap();
+    assert!(message.starts_with("↩️ 취소 커피 -3,000원"), "{message}");
+    assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().starts_with("↩️ 취소"));
+
+    // 숫자 -500도 취소, 0과 부호만 있는 값은 거절하고 저장하지 않는다.
+    assert_eq!(h.spend(&key, json!({ "merchant": "x", "amount": -500 })).await.1["data"]["amount"], -500);
+    for bad in [json!("-"), json!(0), json!("-0원")] {
+        assert_eq!(h.spend(&key, json!({ "merchant": "x", "amount": bad })).await.0, StatusCode::BAD_REQUEST);
+    }
+    let rows: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(rows, 3, "거절된 요청은 저장하지 않는다");
+}

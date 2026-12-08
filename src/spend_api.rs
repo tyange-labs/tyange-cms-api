@@ -28,7 +28,7 @@ pub struct SpendApi {
 pub struct SpendRequest {
     /// 가맹점명. 비우거나 생략하면 `가맹점 미확인`으로 기록한다(애플페이가 가맹점명을 주지 않는 경우).
     pub merchant: Option<String>,
-    /// 금액. 숫자 또는 "5,000원" 같은 문자열 — 숫자만 읽는다.
+    /// 금액. 숫자 또는 "5,000원" 같은 문자열 — 숫자만 읽는다. **앞에 `-`를 붙이면 취소·환불**로 기록해 지출에서 빼고 남은 돈에 더한다(예: "-3,000원").
     pub amount: Any<serde_json::Value>,
     /// 카드 이름(선택).
     pub card: Option<String>,
@@ -296,8 +296,8 @@ impl SpendApi {
             return Err(bad_request("card는 100자 이하여야 합니다."));
         }
         let amount = amount_text(&payload.amount.0)
-            .and_then(|raw| spend::parse_amount(&raw))
-            .ok_or_else(|| bad_request("amount에서 1 이상의 금액을 읽을 수 없습니다."))?;
+            .and_then(|raw| spend::parse_signed_amount(&raw))
+            .ok_or_else(|| bad_request("amount에서 0이 아닌 금액을 읽을 수 없습니다. (취소는 앞에 -를 붙여요)"))?;
 
         let outcome = spend::record(
             &self.state.db,
