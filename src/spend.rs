@@ -1343,6 +1343,14 @@ fn korean_day(d: NaiveDate) -> String {
     format!("{}/{}({})", d.month(), d.day(), w)
 }
 
+/// 입금 권장액에 더하는 여유. 이자가 달의 일수에 따라 조금씩 달라서(28~31일) 출금액이 모자라지 않게 한다.
+const DEPOSIT_MARGIN: i64 = 10_000;
+
+/// 출금액 + 여유를 천 원 단위로 올린 입금 권장액.
+pub fn deposit_amount(amount: i64) -> i64 {
+    (amount + DEPOSIT_MARGIN + 999) / 1000 * 1000
+}
+
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
@@ -1361,7 +1369,8 @@ pub fn reminder_message(list: &[Reminder]) -> String {
             };
             lines.push(format!("  입금 계좌 {}", html_escape(bank)).trim_end().to_string());
             lines.push(format!("  <code>{}</code>", html_escape(number)));
-            lines.push(format!("  <code>{}</code>", r.amount));
+            lines.push(format!("  입금 권장 {}원 (여유 {}원 포함)", format_won(deposit_amount(r.amount)), format_won(DEPOSIT_MARGIN)));
+            lines.push(format!("  <code>{}</code>", deposit_amount(r.amount)));
         }
     }
     if list.iter().any(|r| !holidays_known(r.actual)) {
@@ -1641,7 +1650,8 @@ mod tests {
         assert!(msg.contains("• 1/4(월) 광주은행 원리금 428,909원 출금 · 표시 1/1(금)에서 영업일로 밀림"), "{msg}");
         assert!(!msg.contains("일 뒤") && !msg.contains("잔액이 있는지"), "{msg}");
         let pay = reminder_message(&[Reminder { title: "x".into(), amount: 204400, kind: "info".into(), pay_to: Some("기업은행 123-45".into()), nominal: d("2026-12-10"), actual: d("2026-12-10"), days_left: 0, due: vec![1], keys: vec![] }]);
-        assert!(pay.contains("입금 계좌 기업은행\n  <code>123-45</code>\n  <code>204400</code>"), "{pay}");
+        assert!(pay.contains("입금 계좌 기업은행\n  <code>123-45</code>\n  입금 권장 215,000원 (여유 10,000원 포함)\n  <code>215000</code>"), "{pay}");
+        assert_eq!((deposit_amount(428_909), deposit_amount(21_520), deposit_amount(1_000)), (439_000, 32_000, 11_000));
     }
 
     #[test]
