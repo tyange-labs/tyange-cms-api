@@ -125,6 +125,9 @@ pub struct PlanItem {
     /// 영업일 보정: `next`(비영업일이면 다음 영업일 — 출금), `prev`(이전 영업일 — 급여). 알림 날짜 계산에만 쓴다.
     #[serde(default)]
     pub bizday: Option<String>,
+    /// 입금해야 할 계좌(`은행명 계좌번호`). 미리 알림에 복사하기 쉽게 실린다.
+    #[serde(default)]
+    pub pay_to: Option<String>,
     /// 반복: 없으면 한 번만, `monthly`면 `date`의 일(日)에 매달(짧은 달은 말일). `date`부터 시작한다.
     #[serde(default)]
     pub repeat: Option<String>,

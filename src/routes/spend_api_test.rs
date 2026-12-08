@@ -871,7 +871,7 @@ async fn due_reminders_are_sent_once_and_retried_when_telegram_fails() {
         let sent = sent.lock().unwrap();
         assert_eq!(sent.len(), 1, "여러 건이어도 메시지는 한 통");
         let text = sent[0]["text"].as_str().unwrap();
-        assert!(text.contains("12/10(목) 기업은행 원리금(3400031) 204,400원 출금 — 2일 뒤"), "{text}");
+        assert!(text.contains("12/10(목) 기업은행 원리금(3400031) 204,400원 출금"), "{text}");
         assert!(!text.contains("광주은행"), "{text}");
     }
     // 같은 날 다시 확인해도 또 보내지 않는다.

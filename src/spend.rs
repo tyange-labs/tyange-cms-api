@@ -1242,6 +1242,7 @@ struct ReminderItem {
     repeat: Option<String>,
     remind_days: Option<Vec<i64>>,
     bizday: Option<String>,
+    pay_to: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1256,6 +1257,8 @@ pub struct Reminder {
     pub title: String,
     pub amount: i64,
     pub kind: String,
+    /// 입금해야 할 계좌(`은행명 계좌번호`). 없으면 안내하지 않는다.
+    pub pay_to: Option<String>,
     /// 일정에 적힌 날짜
     pub nominal: NaiveDate,
     /// 영업일 보정을 거친 실제 날짜
@@ -1321,6 +1324,7 @@ pub fn reminders_due(plan_json: &str, today: NaiveDate, is_sent: &dyn Fn(&str) -
                     title: item.title.clone(),
                     amount: item.amount.abs(),
                     kind: item.kind.clone(),
+                    pay_to: item.pay_to.clone().filter(|p| !p.trim().is_empty()),
                     nominal,
                     actual,
                     days_left,
@@ -1339,21 +1343,26 @@ fn korean_day(d: NaiveDate) -> String {
     format!("{}/{}({})", d.month(), d.day(), w)
 }
 
-/// 여러 건을 한 메시지로 묶는다.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// 여러 건을 한 메시지로 묶는다. 텔레그램 HTML 형식이다 — 계좌번호·금액은 `<code>`라 탭하면 복사된다.
 pub fn reminder_message(list: &[Reminder]) -> String {
-    let mut lines = vec!["🔔 곧 있을 입출금 안내".to_string()];
+    let mut lines = vec!["🔔 곧 있을 입출금 안내".to_string(), String::new()];
     for r in list {
-        let when = match r.days_left {
-            0 => "오늘".to_string(),
-            1 => "내일".to_string(),
-            n => format!("{n}일 뒤"),
-        };
         let verb = if r.kind == "income" { "입금" } else { "출금" };
         let shifted = if r.actual != r.nominal { format!(" · 표시 {}에서 영업일로 밀림", korean_day(r.nominal)) } else { String::new() };
-        lines.push(format!("• {} {} {}원 {verb} — {when}{shifted}", korean_day(r.actual), r.title, format_won(r.amount)));
-    }
-    if list.iter().any(|r| r.kind != "income") {
-        lines.push("출금 계좌에 잔액이 있는지 확인하세요.".to_string());
+        lines.push(html_escape(&format!("• {} {} {}원 {verb}{shifted}", korean_day(r.actual), r.title, format_won(r.amount))));
+        if let Some(pay_to) = &r.pay_to {
+            let (bank, number) = match pay_to.trim().split_once(char::is_whitespace) {
+                Some((b, n)) => (b.trim(), n.trim()),
+                None => ("", pay_to.trim()),
+            };
+            lines.push(format!("  입금 계좌 {}", html_escape(bank)).trim_end().to_string());
+            lines.push(format!("  <code>{}</code>", html_escape(number)));
+            lines.push(format!("  <code>{}</code>", r.amount));
+        }
     }
     if list.iter().any(|r| !holidays_known(r.actual)) {
         lines.push(format!("※ {}년 이후 공휴일은 아직 알 수 없어 주말만 반영했어요. 연휴가 있으면 출금일이 더 밀릴 수 있어요.", holiday_kr::LAST_YEAR));
@@ -1376,7 +1385,7 @@ pub async fn send_due_reminders(pool: &SqlitePool, telegram: &Telegram, now: Dat
     for key in due.iter().flat_map(|r| r.keys.iter()) {
         query("INSERT OR IGNORE INTO spend_meta (key, value) VALUES (?, ?)").bind(key).bind(&marker).execute(pool).await?;
     }
-    match telegram.send(&reminder_message(&due)).await {
+    match telegram.send_html(&reminder_message(&due)).await {
         Ok(()) => Ok(due.len()),
         Err(reason) => {
             eprintln!("[spend] 미리 알림 전송 실패: {reason}");
@@ -1433,11 +1442,20 @@ impl Telegram {
 
     /// 메시지를 보낸다. 실패 사유에 토큰(URL에 들어 있다)이 새지 않도록 상태 코드만 돌려준다.
     pub async fn send(&self, text: &str) -> Result<(), String> {
+        self.post(serde_json::json!({ "chat_id": self.chat_id, "text": text })).await
+    }
+
+    /// HTML 형식(`<code>` 등)으로 보낸다.
+    pub async fn send_html(&self, text: &str) -> Result<(), String> {
+        self.post(serde_json::json!({ "chat_id": self.chat_id, "text": text, "parse_mode": "HTML" })).await
+    }
+
+    async fn post(&self, body: serde_json::Value) -> Result<(), String> {
         let url = format!("{}/bot{}/sendMessage", self.api_base.trim_end_matches('/'), self.token);
         let response = self
             .client
             .post(url)
-            .json(&serde_json::json!({ "chat_id": self.chat_id, "text": text }))
+            .json(&body)
             .send()
             .await
             .map_err(|e| if e.is_timeout() { "시간 초과".to_string() } else { "연결 실패".to_string() })?;
@@ -1555,7 +1573,7 @@ mod tests {
         assert!(!holidays_known(d("2099-01-01")));
         assert!(is_business_day(d("2099-01-01")), "모르는 해의 신정도 평일이면 영업일로 본다(주말만 반영)");
         assert!(!is_business_day(d("2099-01-03")), "모르는 해라도 일요일은 쉰다");
-        let late = Reminder { title: "x".into(), amount: 1, kind: "info".into(), nominal: d("2099-01-02"), actual: d("2099-01-02"), days_left: 3, due: vec![3], keys: vec![] };
+        let late = Reminder { title: "x".into(), amount: 1, kind: "info".into(), pay_to: None, nominal: d("2099-01-02"), actual: d("2099-01-02"), days_left: 3, due: vec![3], keys: vec![] };
         assert!(reminder_message(&[late]).contains("공휴일은 아직 알 수 없어"));
     }
 
@@ -1619,11 +1637,11 @@ mod tests {
     fn reminder_message_lists_dates_amounts_and_shifts() {
         let list = reminders_due(REMIND_PLAN, d("2027-01-01"), &|_| false);
         let msg = reminder_message(&list);
-        assert!(msg.starts_with("🔔 곧 있을 입출금 안내"), "{msg}");
-        assert!(msg.contains("• 1/4(월) 광주은행 원리금 428,909원 출금 — 3일 뒤 · 표시 1/1(금)에서 영업일로 밀림"), "{msg}");
-        assert!(msg.ends_with("출금 계좌에 잔액이 있는지 확인하세요."), "{msg}");
-        let today = reminder_message(&[Reminder { title: "x".into(), amount: 5, kind: "income".into(), nominal: d("2026-12-10"), actual: d("2026-12-10"), days_left: 0, due: vec![1], keys: vec![] }]);
-        assert!(today.contains("5원 입금 — 오늘") && !today.contains("잔액이 있는지"), "{today}");
+        assert!(msg.starts_with("🔔 곧 있을 입출금 안내\n\n• "), "{msg}");
+        assert!(msg.contains("• 1/4(월) 광주은행 원리금 428,909원 출금 · 표시 1/1(금)에서 영업일로 밀림"), "{msg}");
+        assert!(!msg.contains("일 뒤") && !msg.contains("잔액이 있는지"), "{msg}");
+        let pay = reminder_message(&[Reminder { title: "x".into(), amount: 204400, kind: "info".into(), pay_to: Some("기업은행 123-45".into()), nominal: d("2026-12-10"), actual: d("2026-12-10"), days_left: 0, due: vec![1], keys: vec![] }]);
+        assert!(pay.contains("입금 계좌 기업은행\n  <code>123-45</code>\n  <code>204400</code>"), "{pay}");
     }
 
     #[test]
