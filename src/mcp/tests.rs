@@ -1368,3 +1368,33 @@ async fn set_spend_limit_accepts_a_percent_budget_but_not_together_with_an_amoun
             .unwrap();
     assert_eq!((amount, pct), (30_000, None));
 }
+
+#[tokio::test]
+async fn partner_section_tools_toggle_visibility_and_log_it() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+
+    let (is_error, text) = h.call(&access, "list_partner_sections", json!({})).await;
+    assert!(!is_error, "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    let on: Vec<&str> = out["partner_sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(on, vec!["checklist"], "처음엔 체크리스트만 켜져 있다");
+
+    let (is_error, text) = h.call(&access, "set_partner_section", json!({ "section": "calendar", "visible": true })).await;
+    assert!(!is_error, "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((out["visible"].as_bool(), out["previous"].as_bool()), (Some(true), Some(false)));
+
+    let (is_error, _) = h.call(&access, "set_partner_section", json!({ "section": "nope", "visible": true })).await;
+    assert!(is_error, "모르는 섹션은 거절");
+
+    let (_, text) = h.call(&access, "list_partner_sections", json!({})).await;
+    let out: Value = serde_json::from_str(&text).unwrap();
+    let on: Vec<&str> = out["partner_sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(on, vec!["calendar", "checklist"]);
+
+    let (action, summary): (String, String) =
+        sqlx::query_as("SELECT action, summary FROM spend_audit ORDER BY audit_id DESC LIMIT 1").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(action, "파트너 섹션 변경");
+    assert!(summary.contains("소비 캘린더") && summary.contains("보임"));
+}
