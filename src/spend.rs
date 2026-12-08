@@ -1612,9 +1612,13 @@ pub async fn set_approval(pool: &SqlitePool, check_key: &str, actor: &str, appro
 // 부여 상태는 `spend_meta`의 `partner_permissions`(JSON {"권한": true/false})에 둔다. 없는 권한은 기본값 — 처음엔 체크리스트 보기·승인만.
 
 /// (권한, 이름, 기본 부여). 권한 문자열은 화면·MCP·API가 함께 쓰는 고정 값이다.
-pub const PERMISSIONS: [(&str, &str, bool); 8] = [
+pub const PERMISSIONS: [(&str, &str, bool); 12] = [
     ("kpi:read", "대시보드 요약 카드(잔액·목표·지출)", false),
-    ("calendar:read", "소비 캘린더", false),
+    ("calendar:spend", "캘린더 · 지출(날짜별 합계)", false),
+    ("calendar:income", "캘린더 · 수입", false),
+    ("calendar:loan", "캘린더 · 원리금", false),
+    ("calendar:fixed", "캘린더 · 고정비용", false),
+    ("calendar:card", "캘린더 · 카드대금", false),
     ("analysis:read", "분석(일별 지출·카테고리)", false),
     ("payments:read", "결제 내역(가맹점·카드 포함)", false),
     ("checklist:read", "출납 체크리스트 보기", true),
@@ -1623,11 +1627,18 @@ pub const PERMISSIONS: [(&str, &str, bool); 8] = [
     ("plan:write", "돈 계획 저장", false),
 ];
 
-/// 권한 이름을 바르게 맞춘다. `calendar`처럼 동작을 빼면 `:read`(단 `plan`은 `plan:write`).
-pub fn normalize_permission(id: &str) -> Option<&'static str> {
+/// 캘린더 층 권한 전부(캘린더 화면을 열 수 있는 권한).
+pub const CALENDAR_PERMISSIONS: [&str; 5] = ["calendar:spend", "calendar:income", "calendar:loan", "calendar:fixed", "calendar:card"];
+
+/// 권한 이름을 바르게 맞춰 실제 권한 목록으로 펼친다. `calendar`·`calendar:read`·`calendar:all`은 캘린더 층 권한 전부,
+/// `plan`은 `plan:write`, 동작이 없는 이름(`analysis`)은 `:read`. 모르면 빈 목록.
+pub fn expand_permission(id: &str) -> Vec<&'static str> {
     let id = id.trim();
+    if matches!(id, "calendar" | "calendar:read" | "calendar:all") {
+        return CALENDAR_PERMISSIONS.to_vec();
+    }
     let full = if id.contains(':') { id.to_string() } else if id == "plan" { "plan:write".to_string() } else { format!("{id}:read") };
-    PERMISSIONS.iter().find(|(i, _, _)| *i == full).map(|(i, _, _)| *i)
+    PERMISSIONS.iter().find(|(i, _, _)| *i == full).map(|(i, _, _)| vec![*i]).unwrap_or_default()
 }
 
 pub fn permission_label(id: &str) -> Option<&'static str> {
@@ -1638,10 +1649,22 @@ pub fn permission_label(id: &str) -> Option<&'static str> {
 pub async fn partner_permissions(pool: &SqlitePool) -> sqlx::Result<Vec<(&'static str, &'static str, bool)>> {
     let json: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'partner_permissions'").fetch_optional(pool).await?;
     let mut saved: std::collections::HashMap<String, bool> = json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
+    // 한때 있던 `calendar:read`(캘린더 전체)는 층 권한 전부로 옮겨 읽는다.
+    if let Some(on) = saved.remove("calendar:read") {
+        for p in CALENDAR_PERMISSIONS {
+            saved.entry(p.to_string()).or_insert(on);
+        }
+    }
     if saved.is_empty() {
         let legacy: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'partner_sections'").fetch_optional(pool).await?;
         let old: std::collections::HashMap<String, bool> = legacy.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         for (id, on) in old {
+            if id == "calendar" {
+                for p in CALENDAR_PERMISSIONS {
+                    saved.insert(p.to_string(), on);
+                }
+                continue;
+            }
             saved.insert(format!("{id}:read"), on);
             if id == "checklist" {
                 saved.insert("checklist:approve".to_string(), on);
@@ -1653,8 +1676,8 @@ pub async fn partner_permissions(pool: &SqlitePool) -> sqlx::Result<Vec<(&'stati
 
 /// 권한 하나를 주거나 거둔다. 모르는 권한이면 None, 아니면 이전 값.
 pub async fn set_partner_permission(pool: &SqlitePool, id: &str, granted: bool) -> sqlx::Result<Option<bool>> {
-    let Some(id) = normalize_permission(id) else { return Ok(None) };
     let current = partner_permissions(pool).await?;
+    let Some(id) = PERMISSIONS.iter().find(|(i, _, _)| *i == id).map(|(i, _, _)| *i) else { return Ok(None) };
     let before = current.iter().find(|(i, _, _)| *i == id).map(|(_, _, v)| *v).unwrap_or(false);
     let map: std::collections::BTreeMap<String, bool> = current.iter().map(|(i, _, v)| (i.to_string(), if *i == id { granted } else { *v })).collect();
     let json = serde_json::to_string(&map).unwrap_or_default();
