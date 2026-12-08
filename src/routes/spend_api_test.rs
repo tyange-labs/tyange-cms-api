@@ -813,3 +813,76 @@ async fn a_negative_amount_records_a_cancellation_that_reduces_totals() {
     let rows: i64 = query_scalar("SELECT COUNT(*) FROM spend_log").fetch_one(&h.pool).await.unwrap();
     assert_eq!(rows, 3, "거절된 요청은 저장하지 않는다");
 }
+
+fn reminder_plan() -> Value {
+    let mut plan = small_plan();
+    plan["items"] = json!([
+        { "date": "2026-12-10", "title": "기업은행 원리금(3400031)", "amount": 204400, "kind": "info", "repeat": "monthly", "remind_days": [3, 1], "bizday": "next" },
+        { "date": "2026-12-01", "title": "광주은행 원리금", "amount": 428909, "kind": "info", "repeat": "monthly", "remind_days": [3, 1], "bizday": "next" },
+    ]);
+    plan
+}
+
+#[tokio::test]
+async fn plan_items_keep_reminder_settings_and_bad_ones_are_rejected() {
+    let h = harness(None).await;
+    assert_eq!(h.admin_put("/spend/plan", reminder_plan()).await.0, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    let item = got["data"]["plan"]["items"].as_array().unwrap().iter().find(|i| i["title"] == "광주은행 원리금").unwrap().clone();
+    assert_eq!(item["remind_days"], json!([3, 1]));
+    assert_eq!(item["bizday"], "next");
+
+    for (name, extra) in [
+        ("0일", json!({ "remind_days": [0] })),
+        ("31일", json!({ "remind_days": [31] })),
+        ("4개", json!({ "remind_days": [1, 2, 3, 4] })),
+        ("중복", json!({ "remind_days": [3, 3] })),
+        ("이상한 보정", json!({ "bizday": "yesterday" })),
+    ] {
+        let mut plan = small_plan();
+        let mut it = json!({ "date": "2026-12-10", "title": "x", "amount": 1, "kind": "info" });
+        for (k, v) in extra.as_object().unwrap() {
+            it[k] = v.clone();
+        }
+        plan["items"] = json!([it]);
+        assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::BAD_REQUEST, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn due_reminders_are_sent_once_and_retried_when_telegram_fails() {
+    let h = harness(None).await;
+    assert_eq!(h.admin_put("/spend/plan", reminder_plan()).await.0, StatusCode::OK);
+
+    // 12/8 14:00 KST(= 05:00 UTC)에 처음 확인: 12/10 출금(남은 2일)의 3일 전 알림을 늦게나마 한 번, 광주(1/4)는 아직 이르다.
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T14:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
+
+    // 텔레그램이 죽어 있으면 보내지 못하고 기록도 남기지 않는다(다음에 다시 시도).
+    let (down, _) = fake_telegram(false).await;
+    let broken = Telegram::new("SECRET".into(), "42".into(), down);
+    assert_eq!(spend::send_due_reminders(&h.pool, &broken, now).await.unwrap(), 0);
+    let marks: i64 = query_scalar("SELECT COUNT(*) FROM spend_meta WHERE key LIKE 'reminder:%'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(marks, 0, "실패하면 보냈다고 기록하지 않는다");
+
+    let (base, sent) = fake_telegram(true).await;
+    let telegram = Telegram::new("SECRET".into(), "42".into(), base);
+    assert_eq!(spend::send_due_reminders(&h.pool, &telegram, now).await.unwrap(), 1);
+    {
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "여러 건이어도 메시지는 한 통");
+        let text = sent[0]["text"].as_str().unwrap();
+        assert!(text.contains("12/10(목) 기업은행 원리금(3400031) 204,400원 출금 — 2일 뒤"), "{text}");
+        assert!(!text.contains("광주은행"), "{text}");
+    }
+    // 같은 날 다시 확인해도 또 보내지 않는다.
+    assert_eq!(spend::send_due_reminders(&h.pool, &telegram, now).await.unwrap(), 0);
+    assert_eq!(sent.lock().unwrap().len(), 1);
+
+    // 다음 날 아침엔 1일 전 알림이 간다("내일").
+    let next = chrono::DateTime::parse_from_rfc3339("2026-12-09T09:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
+    assert_eq!(spend::send_due_reminders(&h.pool, &telegram, next).await.unwrap(), 1);
+    assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().contains("— 내일"));
+    // 그 다음 날(출금 당일)에는 보낼 게 없다.
+    let day = chrono::DateTime::parse_from_rfc3339("2026-12-10T09:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
+    assert_eq!(spend::send_due_reminders(&h.pool, &telegram, day).await.unwrap(), 0);
+}
