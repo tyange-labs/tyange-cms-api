@@ -219,7 +219,7 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
   `GET /spend?from=YYYY-MM-DD&to=YYYY-MM-DD&limit=`(한국 날짜, **`from` 포함·`to` 미포함**, 최신순, 기본 200·최대 1000, 시각은 `2026-12-07T15:43:00+09:00` 형식 KST ISO — 저장은 UTC라 서버가 KST 자정 경계로 바꿔 거른다),
   `GET /spend/limits`, `GET /spend/plan`(저장 전에는 `plan: null`), `PUT /spend/plan`(통째 교체). 계획 = `{cycle_start_day 1~28, allowance_target, kept, holding, items[{date, title, amount, kind(expense|income|info)}], next_kept_note?}`이고
   `spend_meta`의 `plan` 키에 JSON으로 저장한다 — **금액은 코드·저장소가 아니라 DB에만 둔다**. 검증(날짜 형식·종류·금액 범위·항목 100개·메모 200자)이 틀리면 400/422이고 저장하지 않는다.
-  프런트는 `천장 = kept + holding − (주기 안의 expense 합)`으로 "남은 돈"을 계산한다. 운영에 쓰려면 대시보드 도메인을 `main.rs` CORS 허용 origin에 넣어야 한다(로컬 `http://localhost:5173`은 이미 허용).
+  프런트는 `천장 = kept + holding − (주기 안의 expense 합)`으로 "남은 돈"을 계산한다. 운영에 쓰려면 대시보드 도메인을 `main.rs` CORS 허용 origin에 넣어야 한다(대시보드 주소는 `money.tyange.com`으로 옮기는 중이라 `spend.tyange.com`과 둘 다 허용)(로컬 `http://localhost:5173`은 이미 허용).
 - **계획의 표시 기간(`feat/spend-plan-period`)**: `Plan`에 선택 필드 `period_start`·`period_end`(`YYYY-MM-DD`, 둘 다 포함, 함께 넣거나 함께 비움, 시작≤끝, 400일 이하)를 더했다. 대시보드는 이 기간의 결제를 보여 주고 `kept`를 "기간 시작 시점의 가진 돈"으로 쓴다. 필드가 없는 예전 계획도 그대로 읽힌다(`serde(default)`).
 - **반복 일정(`feat/spend-plan-repeat`)**: `PlanItem.repeat`은 비우거나 `monthly`(`date`의 일(日)에 매달, 짧은 달은 말일, `date`부터 시작). 서버는 저장·검증만 하고 날짜 펼치기와 예상 잔액 계산은 프런트(`spend-web`)가 한다. 빈 문자열은 거절(없으면 필드를 빼거나 null).
 - **잔액 기준 시각(`feat/spend-balance-at`)**: `Plan.balance_at`(RFC 3339, 선택)은 `kept`를 센 시각이다. 있으면 `kept`는 그 시각의 잔액이고 화면은 그 이후의 결제·일정만 반영한다. 없으면 예전처럼 `kept`는 기간 시작 때 가진 돈. 형식이 틀리면 400.

@@ -349,8 +349,9 @@ async fn main() -> Result<(), std::io::Error> {
             .allow_origin("https://gotolib.tyange.com")
             .allow_origin("http://localhost:5199")
             .allow_origin("https://poketry.tyange.com")
-            // 소비 대시보드(spend-web). 로컬 개발은 아래 localhost:5173이 이미 허용돼 있다.
+            // 돈 대시보드(spend-web 저장소). 주소를 spend → money로 옮기는 동안 둘 다 허용한다. 로컬 개발은 아래 localhost:5173이 이미 허용돼 있다.
             .allow_origin("https://spend.tyange.com")
+            .allow_origin("https://money.tyange.com")
             .allow_origin("http://localhost:5173")
             .allow_methods(vec!["GET", "POST", "PUT", "DELETE", "OPTIONS"])
             .allow_credentials(true)
