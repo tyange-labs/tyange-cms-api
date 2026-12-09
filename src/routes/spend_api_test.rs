@@ -735,54 +735,20 @@ async fn the_alert_carries_the_remaining_money_when_a_plan_exists() {
 }
 
 #[tokio::test]
-async fn a_percent_budget_follows_the_spendable_total_of_the_plan_period() {
-    let (base, _sent) = fake_telegram(true).await;
-    let h = harness(Some(Telegram::new("SECRET".into(), "42".into(), base))).await;
-    let key = h.create_key("spend").await;
-
-    // 편의점을 소비 가능 총액의 10%로. 돈 계획이 없으면 기준 금액을 몰라 한도 없음처럼 동작한다.
-    spend::set_limit(&h.pool, "편의점", None, Some(10)).await.unwrap();
-    let (_, body) = h.spend(&key, json!({ "merchant": "GS25 강남점", "amount": 5000 })).await;
-    assert!(body["data"]["month_limit"].is_null());
-    assert!(body["data"]["message"].as_str().unwrap().contains("(한도 없음)"));
-
-    // 지금 시각으로 센 100만 원(앞의 5,000원은 센 시각 이후에 쓴 것이 아니라 이전: 10분 전에 센 것으로 둔다).
-    let now_kst = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
-    let mut plan = small_plan();
-    plan["kept"] = json!(1_000_000);
-    plan["period_start"] = json!((now_kst - chrono::Duration::days(2)).format("%Y-%m-%d").to_string());
-    plan["period_end"] = json!((now_kst + chrono::Duration::days(20)).format("%Y-%m-%d").to_string());
-    plan["balance_at"] = json!((now_kst + chrono::Duration::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
-    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
-
-    // 총액 = 기간 내 이미 쓴 돈(5,000 + 7,000) + 안전하게 쓸 수 있는 돈(100만, 센 시각 이후 결제 없음 처리) …
-    let (_, body) = h.spend(&key, json!({ "merchant": "GS25 역삼", "amount": 7000 })).await;
-    let data = &body["data"];
-    // 센 시각이 1분 뒤라 두 결제 모두 센 시각 이전 → 안전한 돈 100만. 총액 = 12,000 + 1,000,000.
-    assert_eq!(data["month_limit"], 101_200, "10% of 1,012,000");
-    assert_eq!(data["month_total"], 12_000, "퍼센트 예산은 기간 합계로 비교한다");
-    assert!(data["message"].as_str().unwrap().contains("이번 기간 12,000원 / 101,200원"));
-
-    // 요약에도 퍼센트와 환산 한도가 보인다.
-    let (_, summary) = h.admin_get("/spend/summary").await;
-    let rows = summary["data"]["categories"].as_array().unwrap();
-    let conv = rows.iter().find(|r| r["category"] == "편의점").unwrap();
-    assert_eq!(conv["month_limit"], 101_200);
-}
-
-#[tokio::test]
-async fn set_limit_switches_between_fixed_percent_and_none() {
+async fn set_limit_is_a_fixed_amount_or_none_and_old_percent_budgets_are_cleared() {
     let h = harness(None).await;
-    spend::set_limit(&h.pool, "커피", Some(50_000), None).await.unwrap();
-    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), Some(spend::LimitSpec::Amount(50_000)));
-    spend::set_limit(&h.pool, "커피", None, Some(15)).await.unwrap();
-    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), Some(spend::LimitSpec::Percent(15)));
-    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), None, "퍼센트 예산은 고정 금액 한도가 아니다");
-    spend::set_limit(&h.pool, "커피", Some(30_000), None).await.unwrap();
-    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), Some(spend::LimitSpec::Amount(30_000)));
-    spend::set_limit(&h.pool, "커피", None, None).await.unwrap();
-    assert_eq!(spend::limit_spec(&h.pool, "커피").await.unwrap(), None);
-    assert_eq!(spend::percent_limit(1_012_000, 10), 101_200);
+    spend::set_limit(&h.pool, "커피", Some(50_000)).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(50_000));
+    spend::set_limit(&h.pool, "커피", Some(30_000)).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(30_000));
+    spend::set_limit(&h.pool, "커피", None).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), None);
+
+    // 예전 DB에 남은 퍼센트 예산은 다시 시작할 때 한도 없음으로 되돌아간다.
+    query("ALTER TABLE spend_limit ADD COLUMN limit_percent INTEGER").execute(&h.pool).await.unwrap();
+    query("INSERT INTO spend_limit (category, monthly_limit, limit_percent) VALUES ('옛퍼센트', 0, 15)").execute(&h.pool).await.unwrap();
+    crate::db::init_db(&h.pool).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "옛퍼센트").await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -1135,4 +1101,88 @@ async fn partner_with_only_the_loan_layer_sees_only_loan_items_and_no_spending()
     let (_, got) = h.call("get", "/spend/sections", &partner, None).await;
     let vis: Vec<&str> = got["data"]["sections"].as_array().unwrap().iter().filter(|s| s["visible"] == true).map(|s| s["id"].as_str().unwrap()).collect();
     assert_eq!(vis, vec!["calendar", "checklist"]);
+}
+
+#[tokio::test]
+async fn recommendation_combines_live_spends_and_baseline_and_rounds_up() {
+    let h = harness(None).await;
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
+    // 기준 데이터: 9/1~11/24(85일)에 커피 85,000(하루 1,000), 편의점 170,000
+    for (c, a) in [("커피", 85_000), ("편의점", 170_000)] {
+        query("INSERT INTO spend_baseline (period_start, period_end, category, amount) VALUES ('2026-09-01', '2026-11-24', ?, ?)").bind(c).bind(a).execute(&h.pool).await.unwrap();
+    }
+    // 결제 기록은 11/25부터: 커피 15일 동안 15,000
+    insert_at(&h, "2026-11-25 01:00:00", "카페", 15_000, "커피").await;
+    let set = crate::spend_reports::recommend(&h.pool, now).await.unwrap();
+    // 기준 기간은 9/11~12/9(90일). 기준 데이터는 9/11~11/24(75일)만 겹치고 결제 기록은 11/25~12/9(15일): 90일 모두 덮인다.
+    assert_eq!(set.covered_days, 90);
+    let coffee = set.items.iter().find(|r| r.category == "커피").unwrap();
+    // 커피: 기준 85,000 × 75/85 = 75,000 + 15,000 = 90,000 / 90일 × 30 = 30,000/월 → ×1.1 = 33,000 → 35,000
+    assert_eq!((coffee.average_monthly, coffee.suggested), (30_000, 35_000));
+    let conv = set.items.iter().find(|r| r.category == "편의점").unwrap();
+    // 편의점: 170,000 × 75/85 = 150,000 / 90 × 30 = 50,000 → ×1.1 = 55,000
+    assert_eq!((conv.average_monthly, conv.suggested), (50_000, 55_000));
+    assert!(set.items[0].average_monthly >= set.items[1].average_monthly, "평균이 큰 순서");
+}
+
+#[tokio::test]
+async fn reports_are_saved_by_the_mcp_style_helper_and_visible_only_with_permission() {
+    let h = harness(None).await;
+    let partner = h.named_key("p", "partner").await;
+    let (id, replaced) = crate::spend_reports::save_report(&h.pool, "2026-11-10", "2026-12-09", "11/10~12/9 소비 평가", "# 총평\n좋았다").await.unwrap();
+    assert!(!replaced);
+    let (id2, replaced) = crate::spend_reports::save_report(&h.pool, "2026-11-10", "2026-12-09", "수정본", "# 총평\n고쳤다").await.unwrap();
+    assert_eq!((id2, replaced), (id, true), "같은 주기는 덮어쓴다");
+
+    // 관리자는 보고, 파트너는 기본 403
+    let (status, got) = h.admin_get("/spend/reports").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["data"]["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(got["data"]["reports"][0]["title"], "수정본");
+    assert!(got["data"]["reports"][0].get("body").is_none(), "목록에는 본문이 없다");
+    let (status, _) = h.call("get", &format!("/spend/reports/{id}"), &partner, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    spend::set_partner_permission(&h.pool, "reports:read", true).await.unwrap();
+    let (status, got) = h.call("get", &format!("/spend/reports/{id}"), &partner, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["data"]["body"], "# 총평\n고쳤다");
+    let (status, _) = h.admin_get("/spend/reports/9999").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn notices_show_the_report_on_the_cycle_start_day_and_the_budget_on_the_first() {
+    let h = harness(None).await;
+    h.admin_put("/spend/plan", json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [] })).await;
+    crate::spend_reports::save_report(&h.pool, "2026-11-10", "2026-12-09", "보고서", "본문").await.unwrap();
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+
+    let n = crate::spend_reports::notices(&h.pool, at("2026-12-10T09:30:00+09:00")).await.unwrap();
+    assert_eq!(n.report.as_ref().map(|r| r.1.as_str()), Some("보고서"));
+    assert!(!n.budget);
+    // 주기 첫날이 아니면 없다. 같은 날 보고서가 아직 없으면 None.
+    assert!(crate::spend_reports::notices(&h.pool, at("2026-12-11T09:30:00+09:00")).await.unwrap().report.is_none());
+    assert!(crate::spend_reports::notices(&h.pool, at("2027-01-10T09:30:00+09:00")).await.unwrap().report.is_none());
+    // 매월 1일이면 예산 안내
+    assert!(crate::spend_reports::notices(&h.pool, at("2027-01-01T09:00:00+09:00")).await.unwrap().budget);
+}
+
+#[tokio::test]
+async fn budgets_are_saved_in_bulk_only_with_budgets_write() {
+    let h = harness(None).await;
+    let partner = h.named_key("p", "partner").await;
+    let body = json!({ "limits": [{ "category": "커피", "monthly_limit": 35000 }, { "category": "택시", "monthly_limit": null }] });
+    let put = |key: String, b: Value| {
+        let cli = &h.cli;
+        async move { cli.put("/spend/limits").header("Authorization", format!("Bearer {key}")).body_json(&b).send().await.0.status() }
+    };
+    assert_eq!(put(partner.clone(), body.clone()).await, StatusCode::FORBIDDEN);
+    spend::set_partner_permission(&h.pool, "budgets:write", true).await.unwrap();
+    assert_eq!(put(partner.clone(), body.clone()).await, StatusCode::OK);
+    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(35_000));
+    assert_eq!(spend::month_limit(&h.pool, "택시").await.unwrap(), None, "금액을 비우면 한도를 없앤다");
+    // 범위를 벗어난 값은 거절하고 아무것도 바꾸지 않는다.
+    let bad = json!({ "limits": [{ "category": "커피", "monthly_limit": 1 }, { "category": "쇼핑", "monthly_limit": 0 }] });
+    assert_eq!(put(partner.clone(), bad).await, StatusCode::BAD_REQUEST);
+    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(35_000));
 }

@@ -1330,43 +1330,28 @@ async fn dashboard_key_tool_creates_a_dashboard_role_key_and_logs_it() {
 }
 
 #[tokio::test]
-async fn set_spend_limit_accepts_a_percent_budget_but_not_together_with_an_amount() {
+async fn set_spend_limit_sets_a_fixed_amount_or_clears_it() {
     let h = harness().await;
     let (access, _) = h.login().await;
 
-    let (is_error, text) = h.call(&access, "set_spend_limit", json!({ "category": "커피", "percent": 15 })).await;
+    let (is_error, text) = h.call(&access, "set_spend_limit", json!({ "category": "커피", "monthly_limit": 30000 })).await;
     assert!(!is_error, "{text}");
-    let got: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(got["percent"], 15);
-    let (pct,): (Option<i64>,) = sqlx::query_as("SELECT limit_percent FROM spend_limit WHERE category = '커피'")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(pct, Some(15));
+    let (amount,): (i64,) = sqlx::query_as("SELECT monthly_limit FROM spend_limit WHERE category = '커피'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(amount, 30_000);
 
-    for args in [
-        json!({ "category": "커피", "percent": 15, "monthly_limit": 1000 }),
-        json!({ "category": "커피", "percent": 0 }),
-        json!({ "category": "커피", "percent": 101 }),
-    ] {
+    // 금액이 범위를 벗어나면 거절하고 값은 그대로.
+    for args in [json!({ "category": "커피", "monthly_limit": 0 }), json!({ "category": "커피", "monthly_limit": -5 })] {
         let (is_error, _) = h.call(&access, "set_spend_limit", args).await;
         assert!(is_error);
     }
-    let (pct,): (Option<i64>,) = sqlx::query_as("SELECT limit_percent FROM spend_limit WHERE category = '커피'")
-        .fetch_one(&h.pool)
-        .await
-        .unwrap();
-    assert_eq!(pct, Some(15), "거부된 요청은 값을 바꾸지 않는다");
+    let (amount,): (i64,) = sqlx::query_as("SELECT monthly_limit FROM spend_limit WHERE category = '커피'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(amount, 30_000, "거부된 요청은 값을 바꾸지 않는다");
 
-    // 고정 금액으로 되돌리면 퍼센트가 풀린다.
-    let (is_error, _) = h.call(&access, "set_spend_limit", json!({ "category": "커피", "monthly_limit": 30000 })).await;
+    // 금액을 생략하면 한도를 없앤다.
+    let (is_error, _) = h.call(&access, "set_spend_limit", json!({ "category": "커피" })).await;
     assert!(!is_error);
-    let (amount, pct): (i64, Option<i64>) =
-        sqlx::query_as("SELECT monthly_limit, limit_percent FROM spend_limit WHERE category = '커피'")
-            .fetch_one(&h.pool)
-            .await
-            .unwrap();
-    assert_eq!((amount, pct), (30_000, None));
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spend_limit WHERE category = '커피'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 0);
 }
 
 #[tokio::test]
@@ -1405,4 +1390,50 @@ async fn partner_permission_tools_grant_and_revoke_and_log_it() {
         sqlx::query_as("SELECT action, summary FROM spend_audit ORDER BY audit_id DESC LIMIT 1").fetch_one(&h.pool).await.unwrap();
     assert_eq!(action, "파트너 권한 변경");
     assert!(summary.contains("출납 승인") && summary.contains("거둠"));
+}
+
+#[tokio::test]
+async fn analysis_data_and_report_tools_round_trip() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    // 지난 주기(11/10~12/9)에 결제 3건
+    for (at, merchant, amount) in [("2026-11-12 10:00", "GS25 강남", 5000), ("2026-11-13 10:00", "GS25 강남", 3000), ("2026-12-01 10:00", "스타벅스", 6000)] {
+        let (is_error, text) = h.call(&access, "record_spend", json!({ "merchant": merchant, "amount": amount, "spent_at": at, "force": true })).await;
+        assert!(!is_error, "{text}");
+    }
+    let (is_error, text) = h.call(&access, "get_cycle_analysis_data", json!({ "cycle_start": "2026-11-10", "cycle_end": "2026-12-09" })).await;
+    assert!(!is_error, "{text}");
+    let data: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(data["totals"]["spent"], 14_000);
+    assert_eq!(data["totals"]["payments"], 3);
+    assert_eq!(data["cycle"]["days"], 30);
+    let cats = data["categories"].as_array().unwrap();
+    assert_eq!(cats[0]["category"], "편의점");
+    assert_eq!(cats[0]["total"], 8_000);
+    assert_eq!(data["largest_payments"][0]["amount"], 6_000);
+    assert_eq!(data["previous_cycles"].as_array().unwrap().len(), 2);
+
+    // 날짜를 하나만 주면 거절
+    let (is_error, _) = h.call(&access, "get_cycle_analysis_data", json!({ "cycle_start": "2026-11-10" })).await;
+    assert!(is_error);
+
+    let (is_error, text) = h.call(&access, "save_spend_report", json!({ "cycle_start": "2026-11-10", "cycle_end": "2026-12-09", "title": "11/10~12/9 소비 평가", "body": "# 총평\n무난" })).await;
+    assert!(!is_error, "{text}");
+    let saved: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(saved["replaced"], false);
+    let (_, text) = h.call(&access, "save_spend_report", json!({ "cycle_start": "2026-11-10", "cycle_end": "2026-12-09", "title": "수정", "body": "고침" })).await;
+    let again: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((again["replaced"].as_bool(), again["report_id"].clone()), (Some(true), saved["report_id"].clone()));
+    let (is_error, _) = h.call(&access, "save_spend_report", json!({ "cycle_start": "2026-12-09", "cycle_end": "2026-11-10", "title": "x", "body": "y" })).await;
+    assert!(is_error, "시작이 끝보다 뒤면 거절");
+
+    let (_, text) = h.call(&access, "list_spend_reports", json!({})).await;
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(list["reports"][0]["title"], "수정");
+
+    // 추천 예산을 그대로 등록
+    let (_, text) = h.call(&access, "get_budget_recommendation", json!({})).await;
+    let rec: Value = serde_json::from_str(&text).unwrap();
+    assert!(rec["items"].as_array().is_some());
 }

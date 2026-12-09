@@ -9,10 +9,11 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use poem::http::StatusCode;
-use poem_openapi::{param::Query, payload::Json, types::Any, Object, OpenApi};
+use poem_openapi::{param::{Path, Query}, payload::Json, types::Any, Object, OpenApi};
 
 use tyange_cms_api::auth::authorization::{ensure_dashboard, AuthGuard, AuthenticatedUser};
 use crate::models::{ApiResponse, AppState};
+use crate::spend_reports;
 use crate::spend::{self, Level, NewSpend, Outcome, Telegram};
 
 const MERCHANT_MAX_CHARS: usize = 200;
@@ -84,10 +85,8 @@ pub struct SpendList {
 #[derive(Debug, Object)]
 pub struct LimitItem {
     pub category: String,
-    /// 고정 금액 한도(원). 퍼센트 예산이면 0.
+    /// 고정 금액 월 한도(원)
     pub monthly_limit: i64,
-    /// 퍼센트 예산이면 소비 가능 총액 대비 %. 고정 금액이면 없음.
-    pub budget_percent: Option<i64>,
 }
 
 #[derive(Debug, Object)]
@@ -233,6 +232,79 @@ pub struct PermissionList {
     /// 이 키의 역할(`admin`·`dashboard`·`partner`)
     pub role: String,
     pub permissions: Vec<PermissionItem>,
+}
+
+#[derive(Debug, Object)]
+pub struct ReportSummary {
+    pub report_id: i64,
+    pub cycle_start: String,
+    pub cycle_end: String,
+    pub title: String,
+    /// 저장한 시각(KST ISO)
+    pub created_at: String,
+}
+
+#[derive(Debug, Object)]
+pub struct ReportDetail {
+    pub report_id: i64,
+    pub cycle_start: String,
+    pub cycle_end: String,
+    pub title: String,
+    /// 평가 본문(마크다운)
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Object)]
+pub struct ReportList {
+    pub reports: Vec<ReportSummary>,
+}
+
+#[derive(Debug, Object)]
+pub struct RecommendationItem {
+    pub category: String,
+    /// 기준 기간의 월 환산 평균(원)
+    pub average_monthly: i64,
+    /// 추천 월 예산(평균 + 여유 10%, 5,000원 단위 올림). 평균이 0이면 0.
+    pub suggested: i64,
+    pub current_limit: Option<i64>,
+}
+
+#[derive(Debug, Object)]
+pub struct Recommendations {
+    pub window_start: String,
+    pub window_end: String,
+    /// 기준 기간 중 데이터가 덮는 날수
+    pub covered_days: i64,
+    pub items: Vec<RecommendationItem>,
+}
+
+#[derive(Debug, serde::Deserialize, Object)]
+pub struct LimitChange {
+    pub category: String,
+    /// 고정 금액 월 예산(원). 없으면 한도를 없앤다.
+    pub monthly_limit: Option<i64>,
+}
+
+#[derive(Debug, serde::Deserialize, Object)]
+pub struct LimitsRequest {
+    pub limits: Vec<LimitChange>,
+}
+
+#[derive(Debug, Object)]
+pub struct ReportNotice {
+    pub report_id: i64,
+    pub title: String,
+    pub cycle_start: String,
+    pub cycle_end: String,
+}
+
+#[derive(Debug, Object)]
+pub struct NoticeList {
+    /// 주기 첫날이면 직전 주기 평가 보고서(있을 때)
+    pub report: Option<ReportNotice>,
+    /// 매월 1일이면 true — 예산 정하기 안내
+    pub budget: bool,
 }
 
 #[derive(Debug, Object)]
@@ -553,7 +625,7 @@ impl SpendApi {
             .await
             .map_err(db_error)?
             .into_iter()
-            .map(|(category, monthly_limit, budget_percent)| LimitItem { category, monthly_limit, budget_percent })
+            .map(|(category, monthly_limit)| LimitItem { category, monthly_limit })
             .collect();
         Ok(Json(ApiResponse { status: true, data: Some(LimitList { limits }), message: None }))
     }
@@ -664,6 +736,91 @@ impl SpendApi {
     #[oai(path = "/spend/checklist/unapprove", method = "post")]
     async fn unapprove_checklist(&self, guard: AuthGuard, body: Json<ApproveRequest>) -> poem::Result<Json<ApiResponse<serde_json::Value>>> {
         self.set_check(&guard.0, &body.0.key, false).await
+    }
+
+    /// 소비 평가 보고서 목록(주기 시작일 최신순). 본문은 싣지 않는다.
+    #[oai(path = "/spend/reports", method = "get")]
+    async fn list_reports(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<ReportList>>> {
+        self.require(&guard.0, &["reports:read"]).await?;
+        let rows = spend_reports::list_reports(&self.state.db).await.map_err(db_error)?;
+        let reports = rows
+            .into_iter()
+            .map(|r| ReportSummary { report_id: r.report_id, cycle_start: r.cycle_start, cycle_end: r.cycle_end, title: r.title, created_at: spend::kst_iso(&r.created_at) })
+            .collect();
+        Ok(Json(ApiResponse { status: true, data: Some(ReportList { reports }), message: None }))
+    }
+
+    /// 보고서 한 건(본문 포함).
+    #[oai(path = "/spend/reports/:id", method = "get")]
+    async fn get_report(&self, guard: AuthGuard, id: Path<i64>) -> poem::Result<Json<ApiResponse<ReportDetail>>> {
+        self.require(&guard.0, &["reports:read"]).await?;
+        let Some(r) = spend_reports::get_report(&self.state.db, id.0).await.map_err(db_error)? else {
+            return Err(poem::Error::from_string("보고서를 찾을 수 없습니다.", StatusCode::NOT_FOUND));
+        };
+        Ok(Json(ApiResponse {
+            status: true,
+            data: Some(ReportDetail { report_id: r.report_id, cycle_start: r.cycle_start, cycle_end: r.cycle_end, title: r.title, body: r.body, created_at: spend::kst_iso(&r.created_at) }),
+            message: None,
+        }))
+    }
+
+    /// 최근 90일 소비로 카테고리별 월 예산을 추천한다(결제 기록 + 기준 데이터).
+    #[oai(path = "/spend/budget-recommendation", method = "get")]
+    async fn get_recommendation(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<Recommendations>>> {
+        self.require(&guard.0, &["budgets:read", "budgets:write"]).await?;
+        let set = spend_reports::recommend(&self.state.db, Utc::now()).await.map_err(db_error)?;
+        let items = set
+            .items
+            .into_iter()
+            .map(|r| RecommendationItem { category: r.category, average_monthly: r.average_monthly, suggested: r.suggested, current_limit: r.current_limit })
+            .collect();
+        Ok(Json(ApiResponse {
+            status: true,
+            data: Some(Recommendations { window_start: set.window_start.to_string(), window_end: set.window_end.to_string(), covered_days: set.covered_days, items }),
+            message: None,
+        }))
+    }
+
+    /// 카테고리 예산(고정 금액)을 여러 개 한 번에 정한다. `monthly_limit`를 비우면 그 카테고리 한도를 없앤다.
+    #[oai(path = "/spend/limits", method = "put")]
+    async fn put_limits(&self, guard: AuthGuard, body: Json<LimitsRequest>) -> poem::Result<Json<ApiResponse<LimitList>>> {
+        self.require(&guard.0, &["budgets:write"]).await?;
+        if body.0.limits.is_empty() || body.0.limits.len() > 50 {
+            return Err(bad_request("limits 는 1~50개여야 합니다."));
+        }
+        for l in &body.0.limits {
+            let c = l.category.trim();
+            if c.is_empty() || c.chars().count() > spend::CATEGORY_MAX_CHARS {
+                return Err(bad_request(&format!("category 는 1~{}자여야 합니다.", spend::CATEGORY_MAX_CHARS)));
+            }
+            if l.monthly_limit.is_some_and(|m| !(1..=spend::MAX_MONTHLY_LIMIT).contains(&m)) {
+                return Err(bad_request("monthly_limit 은 1 이상의 원 단위 정수여야 합니다."));
+            }
+        }
+        for l in &body.0.limits {
+            spend::set_limit(&self.state.db, l.category.trim(), l.monthly_limit).await.map_err(db_error)?;
+        }
+        let actor = spend::actor_label(&self.state.db, &guard.0.user_id, guard.0.api_key_id).await;
+        spend::audit(&self.state.db, &actor, "예산 저장", &format!("카테고리 {}건", body.0.limits.len())).await;
+        let limits = spend::all_limits(&self.state.db).await.map_err(db_error)?.into_iter().map(|(category, monthly_limit)| LimitItem { category, monthly_limit }).collect();
+        Ok(Json(ApiResponse { status: true, data: Some(LimitList { limits }), message: None }))
+    }
+
+    /// 메인 화면 알림: 주기 첫날의 직전 주기 보고서, 매월 1일의 예산 안내. 권한이 없는 쪽은 비운다.
+    #[oai(path = "/spend/notices", method = "get")]
+    async fn get_notices(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<NoticeList>>> {
+        let user = &guard.0;
+        if !matches!(user.role.as_str(), "admin" | "dashboard" | "partner") {
+            return Err(poem::Error::from_string("대시보드 권한이 없습니다.", StatusCode::FORBIDDEN));
+        }
+        let n = spend_reports::notices(&self.state.db, Utc::now()).await.map_err(db_error)?;
+        let report = if self.has(user, "reports:read").await? {
+            n.report.map(|(report_id, title, cycle_start, cycle_end)| ReportNotice { report_id, title, cycle_start, cycle_end })
+        } else {
+            None
+        };
+        let budget = n.budget && (self.has(user, "budgets:read").await? || self.has(user, "budgets:write").await?);
+        Ok(Json(ApiResponse { status: true, data: Some(NoticeList { report, budget }), message: None }))
     }
 
     /// 이 키가 가진 권한 전부(`자원:동작`). 화면이 메뉴·블록·버튼을 정하는 데 쓰고 로그인 확인에도 쓴다. 대시보드 계열 키 모두 호출할 수 있다.
