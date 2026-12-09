@@ -1253,13 +1253,11 @@ async fn reserve_is_visible_only_with_budget_permission() {
 }
 
 #[tokio::test]
-async fn alerts_for_overruns_and_unsorted_spend_append_the_reserve_line() {
+async fn alerts_do_not_carry_a_reserve_line() {
     let h = harness(None).await;
     let key = h.create_key("spend").await;
     let (_, body) = h.spend(&key, json!({ "merchant": "알수없는상점", "amount": 12_000 })).await;
-    assert!(body["data"]["message"].as_str().unwrap().ends_with("예비비 88,000원 / 100,000원"));
-    let (_, body) = h.spend(&key, json!({ "merchant": "GS25", "amount": 1_000 })).await;
-    assert!(!body["data"]["message"].as_str().unwrap().contains("예비비"), "한도 안의 분류된 결제에는 붙이지 않는다");
+    assert!(!body["data"]["message"].as_str().unwrap().contains("예비비"));
 }
 
 #[tokio::test]

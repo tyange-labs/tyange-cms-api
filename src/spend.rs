@@ -726,16 +726,6 @@ pub async fn record(
         balance,
     });
     let level = month_limit.map_or(Level::Normal, |l| level(month_total, l));
-    // 한도를 넘겼거나 미분류인 결제는 예비비에서 나가므로 잔여를 덧붙인다.
-    let message = if new.amount > 0 && (level == Level::Over || category == DEFAULT_CATEGORY) {
-        match reserve_status(pool, new.spent_at).await? {
-            Some(r) => format!("{message}\n예비비 {}원 / {}원", format_won(r.remaining), format_won(r.limit)),
-            None => message,
-        }
-    } else {
-        message
-    };
-
     let notified = match (telegram, new.notify) {
         (Some(telegram), true) => match telegram.send(&message).await {
             Ok(()) => true,
