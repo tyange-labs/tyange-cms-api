@@ -180,7 +180,7 @@ async fn without_telegram_config_it_only_records() {
     let key = h.create_key("spend").await;
     let (status, body) = h.spend(&key, json!({ "merchant": "알수없는상점", "amount": 12000 })).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"]["category"], "기타");
+    assert_eq!(body["data"]["category"], "미분류");
     assert_eq!(body["data"]["notified"], false);
 }
 
@@ -254,7 +254,7 @@ async fn summary_lists_limits_and_unlimited_categories() {
     let h = harness(None).await;
     let key = h.create_key("spend").await;
     h.spend(&key, json!({ "merchant": "GS25", "amount": 85_000 })).await;
-    query("DELETE FROM spend_limit WHERE category = '기타'").execute(&h.pool).await.unwrap();
+    query("DELETE FROM spend_limit WHERE category = '예비비'").execute(&h.pool).await.unwrap();
     h.spend(&key, json!({ "merchant": "알수없는상점", "amount": 7000 })).await;
 
     let response = h
@@ -270,7 +270,7 @@ async fn summary_lists_limits_and_unlimited_categories() {
     assert_eq!(conv["month_total"], 85_000);
     assert_eq!(conv["percent"], 85);
     assert_eq!(conv["level"], "warn");
-    let etc = cats.iter().find(|c| c["category"] == "기타").unwrap();
+    let etc = cats.iter().find(|c| c["category"] == "미분류").unwrap();
     assert_eq!(etc["month_total"], 7000);
     assert_eq!(etc["month_limit"], Value::Null);
     assert_eq!(body["data"]["week_total"], 92_000);
@@ -353,7 +353,7 @@ async fn a_blank_merchant_is_recorded_as_unknown() {
     {
         let (status, resp) = h.spend(&key, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{i}: {body}");
-        assert_eq!(resp["data"]["category"], "기타");
+        assert_eq!(resp["data"]["category"], "미분류");
     }
     let names: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE merchant = '가맹점 미확인'")
         .fetch_one(&h.pool)
@@ -399,11 +399,11 @@ async fn insert_at(h: &Harness, utc: &str, merchant: &str, amount: i64, category
 async fn list_covers_kst_days_with_an_inclusive_start_and_exclusive_end() {
     let h = harness(None).await;
     // KST 12/10은 UTC 12/9 15:00 ~ 12/10 15:00
-    insert_at(&h, "2026-12-09 14:59:59", "전날 마지막 초", 1, "기타").await; // KST 12/9 23:59:59 → 밖
-    insert_at(&h, "2026-12-09 15:00:00", "12/10 첫 초", 2, "기타").await; // KST 12/10 00:00:00 → 안(포함)
+    insert_at(&h, "2026-12-09 14:59:59", "전날 마지막 초", 1, "미분류").await; // KST 12/9 23:59:59 → 밖
+    insert_at(&h, "2026-12-09 15:00:00", "12/10 첫 초", 2, "미분류").await; // KST 12/10 00:00:00 → 안(포함)
     insert_at(&h, "2026-12-09 15:30:00", "12/10 자정 직후", 3, "카페").await; // KST 00:30
     insert_at(&h, "2026-12-10 14:59:59", "12/10 마지막 초", 4, "편의점").await; // KST 23:59:59 → 안
-    insert_at(&h, "2026-12-10 15:00:00", "12/11 첫 초", 5, "기타").await; // to=12/11 이면 밖
+    insert_at(&h, "2026-12-10 15:00:00", "12/11 첫 초", 5, "미분류").await; // to=12/11 이면 밖
 
     let (status, body) = h.admin_get("/spend?from=2026-12-10&to=2026-12-11").await;
     assert_eq!(status, StatusCode::OK);
@@ -419,7 +419,7 @@ async fn list_covers_kst_days_with_an_inclusive_start_and_exclusive_end() {
 async fn list_respects_limit_and_rejects_bad_ranges() {
     let h = harness(None).await;
     for i in 0..5 {
-        insert_at(&h, &format!("2026-12-10 0{i}:00:00"), &format!("가게{i}"), 100 + i, "기타").await;
+        insert_at(&h, &format!("2026-12-10 0{i}:00:00"), &format!("가게{i}"), 100 + i, "미분류").await;
     }
     let (_, body) = h.admin_get("/spend?from=2026-12-01&to=2027-01-01&limit=2").await;
     assert_eq!(body["data"]["spends"].as_array().unwrap().len(), 2);
@@ -1218,5 +1218,79 @@ async fn coffee_category_is_renamed_to_cafe_everywhere_and_v3_rules_are_seeded()
     assert_eq!(spend::classify("코리아세븐구로공단점", &rules), "편의점");
     assert_eq!(spend::classify("우드스톤", &rules), "카페");
     assert_eq!(spend::classify("나이스-에프엠제이인터내셔날", &rules), "쇼핑");
-    assert_eq!(spend::classify("코레일유통자판기", &rules), "기타", "자판기는 기타로 둔다");
+    assert_eq!(spend::classify("코레일유통자판기", &rules), "미분류", "자판기는 기타로 둔다");
+}
+
+#[tokio::test]
+async fn reserve_covers_category_overruns_and_unsorted_spend() {
+    let h = harness(None).await;
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
+    insert_at(&h, "2026-12-03 01:00:00", "GS25", 130_000, "편의점").await; // 한도 10만 → 3만 초과
+    insert_at(&h, "2026-12-04 01:00:00", "카페", 20_000, "카페").await; // 한도 안
+    insert_at(&h, "2026-12-05 01:00:00", "문구점", 5_000, "미분류").await;
+    let r = spend::reserve_status(&h.pool, now).await.unwrap().unwrap();
+    assert_eq!((r.limit, r.used, r.remaining), (100_000, 35_000, 65_000));
+    assert_eq!(r.uses, vec![("편의점".to_string(), 30_000), ("미분류".to_string(), 5_000)]);
+
+    let (status, got) = h.admin_get("/spend/reserve").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["data"]["set"], true);
+    assert_eq!(got["data"]["limit"], 100_000);
+
+    // 예비비 한도가 없으면 set=false
+    query("DELETE FROM spend_limit WHERE category = '예비비'").execute(&h.pool).await.unwrap();
+    assert!(spend::reserve_status(&h.pool, now).await.unwrap().is_none());
+    let (_, got) = h.admin_get("/spend/reserve").await;
+    assert_eq!(got["data"]["set"], false);
+}
+
+#[tokio::test]
+async fn reserve_is_visible_only_with_budget_permission() {
+    let h = harness(None).await;
+    let partner = h.named_key("p", "partner").await;
+    let (status, _) = h.call("get", "/spend/reserve", &partner, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn alerts_for_overruns_and_unsorted_spend_append_the_reserve_line() {
+    let h = harness(None).await;
+    let key = h.create_key("spend").await;
+    let (_, body) = h.spend(&key, json!({ "merchant": "알수없는상점", "amount": 12_000 })).await;
+    assert!(body["data"]["message"].as_str().unwrap().ends_with("예비비 88,000원 / 100,000원"));
+    let (_, body) = h.spend(&key, json!({ "merchant": "GS25", "amount": 1_000 })).await;
+    assert!(!body["data"]["message"].as_str().unwrap().contains("예비비"), "한도 안의 분류된 결제에는 붙이지 않는다");
+}
+
+#[tokio::test]
+async fn recommendation_excludes_unsorted_and_reserve_and_suggests_ten_percent_reserve() {
+    let h = harness(None).await;
+    let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
+    for (c, a) in [("카페", 85_000), ("편의점", 170_000), ("미분류", 30_000)] {
+        query("INSERT INTO spend_baseline (period_start, period_end, category, amount) VALUES ('2026-09-01', '2026-11-24', ?, ?)").bind(c).bind(a).execute(&h.pool).await.unwrap();
+    }
+    let set = crate::spend_reports::recommend(&h.pool, now).await.unwrap();
+    assert!(set.items.iter().all(|r| r.category != "미분류" && r.category != "예비비"));
+    let sum: i64 = set.items.iter().map(|r| r.suggested).sum();
+    assert_eq!(set.reserve_suggested, (sum / 10 + 4_999) / 5_000 * 5_000);
+    assert_eq!(set.reserve_current, Some(100_000));
+    let (_, got) = h.admin_get("/spend/budget-recommendation").await;
+    assert_eq!(got["data"]["reserve_current"], 100_000);
+}
+
+#[tokio::test]
+async fn old_etc_category_becomes_unsorted_and_its_limit_becomes_the_reserve() {
+    let h = harness(None).await;
+    query("DELETE FROM spend_limit WHERE category = '예비비'").execute(&h.pool).await.unwrap();
+    query("INSERT INTO spend_limit (category, monthly_limit) VALUES ('기타', 70000)").execute(&h.pool).await.unwrap();
+    insert_at(&h, "2026-12-03 01:00:00", "문구점", 2_500, "기타").await;
+    query("INSERT INTO spend_rule (keyword, category) VALUES ('자판기X', '기타')").execute(&h.pool).await.unwrap();
+    init_db(&h.pool).await.unwrap();
+    init_db(&h.pool).await.unwrap(); // 여러 번 실행해도 같다
+    let cat: String = query_scalar("SELECT category FROM spend_log WHERE merchant = '문구점'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(cat, "미분류");
+    let rule: String = query_scalar("SELECT category FROM spend_rule WHERE keyword = '자판기X'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(rule, "미분류");
+    assert_eq!(spend::month_limit(&h.pool, "예비비").await.unwrap(), Some(70_000));
+    assert_eq!(spend::month_limit(&h.pool, "기타").await.unwrap(), None);
 }

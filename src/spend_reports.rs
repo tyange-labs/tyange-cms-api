@@ -154,6 +154,10 @@ pub struct RecommendationSet {
     /// 그 기간 중 데이터가 덮는 날수(90에 가까울수록 믿을 만하다)
     pub covered_days: i64,
     pub items: Vec<Recommendation>,
+    /// 추천 예비비 = 카테고리 추천 예산 합의 `RESERVE_PERCENT`%(5,000원 단위 올림). 합이 0이면 0.
+    pub reserve_suggested: i64,
+    /// 지금 정해 둔 예비비 한도
+    pub reserve_current: Option<i64>,
 }
 
 /// 최근 `RECOMMEND_WINDOW_DAYS`일의 소비로 카테고리별 월 예산을 추천한다.
@@ -164,6 +168,9 @@ pub async fn recommend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Re
     let limits: std::collections::BTreeMap<String, i64> = spend::all_limits(pool).await?.into_iter().collect();
     let mut cats: std::collections::BTreeSet<String> = totals.keys().cloned().collect();
     cats.extend(limits.keys().cloned());
+    // 미분류는 정리할 대상이고 예비비는 카테고리가 아니라서 카테고리 추천에서 뺀다.
+    cats.remove(spend::DEFAULT_CATEGORY);
+    cats.remove(spend::RESERVE_CATEGORY);
     let mut items = Vec::new();
     for category in cats {
         let total = totals.get(&category).copied().unwrap_or(0);
@@ -172,7 +179,9 @@ pub async fn recommend(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Re
         items.push(Recommendation { category: category.clone(), average_monthly: average, suggested, current_limit: limits.get(&category).copied() });
     }
     items.sort_by(|a, b| b.average_monthly.cmp(&a.average_monthly).then_with(|| a.category.cmp(&b.category)));
-    Ok(RecommendationSet { window_start: start, window_end: end, covered_days: covered, items })
+    let sum: i64 = items.iter().map(|i| i.suggested).sum();
+    let reserve_suggested = if sum > 0 { ceil_to(sum * spend::RESERVE_PERCENT / 100, RECOMMEND_STEP).max(RECOMMEND_STEP) } else { 0 };
+    Ok(RecommendationSet { window_start: start, window_end: end, covered_days: covered, items, reserve_suggested, reserve_current: limits.get(spend::RESERVE_CATEGORY).copied() })
 }
 
 /// 주기 하나를 평가하는 데 필요한 숫자를 한 번에 모은다(Claude가 읽고 평가를 쓴다). 금액은 원 단위 정수.
@@ -203,6 +212,26 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
     let total = recorded_total + baseline_total;
     let count: i64 = totals.iter().map(|(_, _, _, n)| *n).sum();
     let limits: std::collections::BTreeMap<String, i64> = spend::all_limits(pool).await?.into_iter().collect();
+    // 예비비: 한도를 넘긴 카테고리의 초과분과 미분류 지출이 예비비에서 나간 것으로 본다(이 주기 기준).
+    let reserve = limits.get(spend::RESERVE_CATEGORY).map(|reserve_limit| {
+        let mut uses: Vec<(String, i64)> = totals
+            .iter()
+            .filter_map(|(c, r, b, _)| {
+                let t = r + b;
+                let over = if c == spend::DEFAULT_CATEGORY {
+                    t
+                } else if c == spend::RESERVE_CATEGORY {
+                    0
+                } else {
+                    limits.get(c).map_or(0, |l| t - l)
+                };
+                (over > 0).then(|| (c.clone(), over))
+            })
+            .collect();
+        uses.sort_by(|a, b| b.1.cmp(&a.1));
+        let used: i64 = uses.iter().map(|u| u.1).sum();
+        json!({ "limit": reserve_limit, "used": used, "remaining": reserve_limit - used, "uses": uses.iter().map(|(c, a)| json!({ "category": c, "amount": a })).collect::<Vec<_>>() })
+    });
     let categories: Vec<Value> = totals
         .iter()
         .map(|(c, r, b, n)| {
@@ -239,7 +268,7 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
         .bind(&to)
         .fetch_all(pool)
         .await?;
-    // 분류 규칙에 걸리지 않아 `기타`로 들어간 가맹점(이름과 횟수만 — 금액은 싣지 않는다). Claude가 규칙 추가를 제안하는 데 쓴다.
+    // 분류 규칙에 걸리지 않아 `미분류`로 들어간 가맹점(이름과 횟수만 — 금액은 싣지 않는다). Claude가 규칙 추가를 제안하는 데 쓴다.
     let uncategorized: Vec<(String, i64)> = query_as("SELECT merchant, COUNT(*) FROM spend_log WHERE spent_at >= ? AND spent_at < ? AND category = ? GROUP BY merchant ORDER BY COUNT(*) DESC, merchant LIMIT 30")
         .bind(&from)
         .bind(&to)
@@ -268,6 +297,7 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
         "totals": { "spent": total, "recorded": recorded_total, "baseline_estimate": baseline_total, "payments": count, "spend_days": spend_days, "daily_average": if days > 0 { total / days } else { 0 }, "refunded": { "amount": refunds.0, "count": refunds.1 } },
         "coverage": { "cycle_days": days, "recorded_days": recorded_days, "baseline_days": baseline_covered_days, "uncovered_days": (days - recorded_days - baseline_covered_days).max(0) },
         "categories": categories,
+        "reserve": reserve,
         "daily": daily.iter().map(|(day, t, n)| json!({ "date": day, "total": t, "count": n })).collect::<Vec<_>>(),
         "weekday": weekday.iter().map(|(w, t, n)| json!({ "weekday": names[w.parse::<usize>().unwrap_or(0) % 7], "total": t, "count": n })).collect::<Vec<_>>(),
         "largest_payments": top.iter().map(|(m, a, at, c)| json!({ "merchant": m, "amount": a, "at": at, "category": c })).collect::<Vec<_>>(),
@@ -276,6 +306,7 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
         "previous_cycles": previous,
         "budget_recommendation": {
             "window": { "start": rec.window_start.to_string(), "end": rec.window_end.to_string(), "covered_days": rec.covered_days },
+            "reserve": { "suggested": rec.reserve_suggested, "current_limit": rec.reserve_current },
             "items": rec.items.iter().map(|r| json!({ "category": r.category, "average_monthly": r.average_monthly, "suggested": r.suggested, "current_limit": r.current_limit })).collect::<Vec<_>>(),
         },
         "notes": "totals.spent 는 서버 결제 기록(recorded)과, 결제 기록이 없던 구간을 채운 기준 데이터(baseline_estimate, 예전 카드 명세서를 기간 안에서 고르게 쓴 것으로 일할 환산한 근사치)의 합이다. 건별 정보(daily·weekday·largest_payments·repeat_merchants)는 결제 기록 구간만 담긴다. coverage 의 uncovered_days 는 어느 쪽도 데이터가 없는 날수다. previous_cycles 는 결제 기록과 기준 데이터(예전 카드 명세서의 카테고리별 합계, 기간 안에서 고르게 쓴 것으로 환산)를 합친 값이고 covered_days 가 그 주기 중 데이터가 덮는 날수다. 예산(monthly_limit)은 월 단위이고 한 주기는 한 달쯤이다.",
