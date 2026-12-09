@@ -16,7 +16,7 @@ pub enum Notice {
     /// 대출 사전 안내
     LoanDue { bank: &'static str, loan_ref: String, due: NaiveDate, principal: Option<i64>, interest: Option<i64>, total: i64 },
     /// 신한 앱 출금 알림
-    Withdrawal { amount: i64, month: u32, day: u32 },
+    Withdrawal { amount: i64, /** 금액 뒤의 내용(받는 곳·거래 설명) */ desc: String, month: u32, day: u32 },
 }
 
 /// 라벨 뒤의 첫 숫자(쉼표·통화 기호 건너뜀).
@@ -95,7 +95,9 @@ fn parse_withdrawal(text: &str) -> Option<Notice> {
     let runs = digit_runs(date_line);
     let (m, d) = (*runs.first()?, *runs.get(1)?);
     NaiveDate::from_ymd_opt(2000, m as u32, d as u32)?;
-    Some(Notice::Withdrawal { amount, month: m as u32, day: d as u32 })
+    // 금액이 있는 줄에서 금액("800원") 뒤의 글자가 거래 내용이다.
+    let desc = text.lines().find(|l| l.contains('원') && l.chars().next().is_some_and(|c| c.is_ascii_digit())).and_then(|l| l.split_once('원')).map_or(String::new(), |(_, rest)| rest.trim().to_string());
+    Some(Notice::Withdrawal { amount, desc, month: m as u32, day: d as u32 })
 }
 
 /// 알림 원문을 읽는다. 모르는 형식이면 `None`.
@@ -121,6 +123,17 @@ pub fn with_year(month: u32, day: u32, today: NaiveDate) -> Option<NaiveDate> {
     } else {
         Some(this)
     }
+}
+
+/// 출금 알림의 거래 내용이 이 회차(대출 상환)로 갔다고 볼 만한가. 내용에 "대출"·"CMS"가 있거나 회차 이름의 은행 이름("광주은행 …" → "광주")이 있어야 하고,
+/// 본인 계좌 이체 같은 "입출금"·"이체" 내용은 아니다. 내용이 비어 있으면 알 수 없으니 아니다.
+pub fn destination_ok(title: &str, desc: &str) -> bool {
+    let d = desc.trim();
+    if d.is_empty() || d.contains("입출금") || d.contains("이체") {
+        return false;
+    }
+    let bank = title.split_whitespace().next().unwrap_or("").trim_end_matches("은행");
+    d.contains("대출") || d.contains("CMS") || (!bank.is_empty() && d.contains(bank))
 }
 
 /// 이름에 이 글자가 든 체크리스트 회차가 그 은행의 대출이다.
@@ -192,7 +205,7 @@ pub async fn apply(pool: &SqlitePool, telegram: Option<&Telegram>, text: &str, n
             }
             Ok(Some(Outcome { kind: "loan_due", message, matched: title.into_iter().collect() }))
         }
-        Notice::Withdrawal { amount, month, day } => {
+        Notice::Withdrawal { amount, desc, month, day } => {
             let Some(date) = with_year(month, day, today) else { return Ok(Some(Outcome { kind: "ignored", message: "날짜를 읽을 수 없어요".into(), matched: vec![] })) };
             let all = spend::checklist_occurrences(&json, date - Duration::days(4), date + Duration::days(4));
             let keys: Vec<String> = all.iter().map(|o| o.key.clone()).collect();
@@ -201,7 +214,7 @@ pub async fn apply(pool: &SqlitePool, telegram: Option<&Telegram>, text: &str, n
             // 아직 체크 안 된 신한 입금 회차, 안내 금액이 있으면 그 금액.
             let open: Vec<(String, i64)> = all
                 .iter()
-                .filter(|o| (o.actual - date).num_days().abs() <= 3 && o.pay_to.as_deref().is_some_and(|p| p.starts_with("신한")))
+                .filter(|o| (o.actual - date).num_days().abs() <= 3 && o.pay_to.as_deref().is_some_and(|p| p.starts_with("신한")) && destination_ok(&o.title, &desc))
                 .filter(|o| !approvals.get(&o.key).is_some_and(|g| g.iter().any(|(a, _)| a == spend::SINGLE_CHECK_ACTOR)))
                 .map(|o| (o.key.clone(), notices.iter().find(|n| n.0 == o.title && (n.1 - o.actual).num_days().abs() <= 3).map_or(o.amount, |n| n.2)))
                 .collect();
@@ -265,7 +278,7 @@ mod tests {
     fn parses_the_three_formats() {
         assert_eq!(parse(GWANGJU), Some(Notice::LoanDue { bank: "광주", loan_ref: "1234".into(), due: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), principal: Some(50_000), interest: Some(10_000), total: 60_000 }));
         assert_eq!(parse(IBK), Some(Notice::LoanDue { bank: "기업", loan_ref: "1122222".into(), due: NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(), principal: Some(100_000), interest: Some(109), total: 100_109 }));
-        assert_eq!(parse(SHINHAN), Some(Notice::Withdrawal { amount: 800, month: 12, day: 9 }));
+        assert_eq!(parse(SHINHAN), Some(Notice::Withdrawal { amount: 800, desc: "홍길동 입출금(0000)".into(), month: 12, day: 9 }));
     }
 
     #[test]
@@ -273,6 +286,16 @@ mod tests {
         assert_eq!(parse("입금\n800원 홍길동 입출금(0000)\n12.09 15:30 잔액  2,004원"), None);
         assert_eq!(parse("그냥 문자"), None);
         assert_eq!(parse("출금"), None);
+    }
+
+    #[test]
+    fn destination_must_look_like_a_loan_payment() {
+        assert!(destination_ok("가은행 원리금 ①", "가은행대출관 CMS지급"));
+        assert!(destination_ok("신한 신규대출 이자", "대출이자"));
+        assert!(destination_ok("광주은행 원리금 ①", "광주은행대출관"));
+        assert!(!destination_ok("광주은행 원리금 ①", "홍길동 입출금(0000)"), "본인 이체는 아니다");
+        assert!(!destination_ok("광주은행 원리금 ①", "스타벅스"));
+        assert!(!destination_ok("광주은행 원리금 ①", ""), "내용이 없으면 알 수 없다");
     }
 
     #[test]

@@ -1381,7 +1381,7 @@ async fn ibk_notice_matches_by_the_loan_number_and_overrides_the_amount() {
 #[tokio::test]
 async fn shinhan_withdrawal_checks_exactly_the_matching_items_and_nothing_else() {
     let h = notice_harness().await;
-    let w = |amount: &str| format!("출금\n{amount}원 홍길동 입출금(0000)\n12.01 09:30 잔액  5,000원");
+    let w = |amount: &str| format!("출금\n{amount}원 가은행대출관 CMS지급\n12.01 09:30 잔액  5,000원");
     // 합이 맞는 조합이 없으면 아무것도 하지 않는다.
     let out = crate::spend_notices::apply(&h.pool, None, &w("12,345"), at("2026-12-01T10:00:00+09:00")).await.unwrap().unwrap();
     assert_eq!((out.kind, out.matched.len()), ("withdrawal_unmatched", 0));
@@ -1418,4 +1418,17 @@ async fn shinhan_withdrawal_matches_a_single_item_even_when_the_bank_debits_a_co
     let text = "출금\n23,000원 대출이자\n12.11 06:02 잔액  5,000원";
     let out = crate::spend_notices::apply(&h.pool, None, text, at("2026-12-11T07:00:00+09:00")).await.unwrap().unwrap();
     assert_eq!((out.kind, out.matched), ("withdrawal_checked", vec!["다 이자".to_string()]));
+}
+
+#[tokio::test]
+async fn shinhan_withdrawal_with_the_right_amount_but_the_wrong_destination_is_not_checked() {
+    let h = notice_harness().await;
+    // 금액은 "다 이자"(23,000원)와 같지만 받는 곳이 본인 이체·가맹점이면 체크하지 않는다.
+    for desc in ["홍길동 입출금(0000)", "스타벅스", ""] {
+        let text = format!("출금\n23,000원 {desc}\n12.14 06:02 잔액  5,000원");
+        let out = crate::spend_notices::apply(&h.pool, None, &text, at("2026-12-14T07:00:00+09:00")).await.unwrap().unwrap();
+        assert_eq!(out.kind, "withdrawal_unmatched", "desc={desc:?}");
+    }
+    let (_, got) = h.admin_get("/spend/checklist?from=2026-12-01&to=2026-12-31").await;
+    assert!(got["data"]["items"].as_array().unwrap().iter().all(|i| i["confirmed"] == false));
 }
