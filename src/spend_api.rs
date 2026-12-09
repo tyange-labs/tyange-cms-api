@@ -136,6 +136,9 @@ pub struct PlanItem {
     /// 반복: 없으면 한 번만, `monthly`면 `date`의 일(日)에 매달(짧은 달은 말일). `date`부터 시작한다.
     #[serde(default)]
     pub repeat: Option<String>,
+    /// 이미 카드대금 안에 들어 있는 항목(예: 카드 할부). 예산 화면의 고정비용에는 더하지만 캘린더에서는 카드대금과 겹쳐 두 번 보이지 않게 숨긴다. 표시 전용이다.
+    #[serde(default)]
+    pub in_card: Option<bool>,
 }
 
 /// 사용자가 정한 돈 계획. 금액은 코드·저장소가 아니라 DB에만 둔다.
