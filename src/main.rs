@@ -15,6 +15,7 @@ mod routes;
 mod services;
 mod spend;
 mod spend_api;
+mod spend_notices;
 mod spend_reports;
 mod utils;
 

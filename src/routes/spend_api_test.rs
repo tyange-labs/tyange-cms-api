@@ -1323,3 +1323,125 @@ async fn checklist_defaults_to_a_single_shared_checkbox() {
     let (_, got) = h.call("get", list, &a, None).await;
     assert_eq!(got["data"]["items"][0]["confirmed"], false);
 }
+
+fn at(s: &str) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc)
+}
+
+async fn notice_harness() -> Harness {
+    let h = harness(None).await;
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [
+            { "date": "2026-12-01", "title": "가은행 원리금 ①", "amount": 60000, "kind": "info", "repeat": "monthly", "checklist": true, "pay_to": "신한은행 000" },
+            { "date": "2026-12-01", "title": "가은행 원리금 ②", "amount": 10000, "kind": "info", "repeat": "monthly", "checklist": true, "pay_to": "신한은행 000" },
+            { "date": "2026-12-10", "title": "나은행 원리금(1122222)", "amount": 100400, "kind": "info", "repeat": "monthly", "checklist": true, "pay_to": "나은행 111" },
+            { "date": "2026-12-14", "title": "다 이자", "amount": 23000, "kind": "info", "repeat": "monthly", "checklist": true, "pay_to": "신한은행 000" }
+        ] }),
+    )
+    .await;
+    h
+}
+
+const N_GWANGJU: &str = "[가은행]\n고객님 안녕하십니까.\n테스트론(1234)의 원리금 출금일은 2026년 12월 01일입니다.\n▶ 원금 : ￦50,000\n▶ 이자 : ￦11,000\n▶ 합계 : ￦61,000\n";
+
+#[tokio::test]
+async fn loan_notice_replaces_the_planned_amount_with_the_notice_amount() {
+    let h = notice_harness().await;
+    // 광주은행 형식은 "광주은행" 글자가 필요해 같은 이름으로 만든다.
+    let text = N_GWANGJU.replace("[가은행]", "[광주은행]");
+    // 계획 항목 이름에 "광주"가 있어야 은행 후보가 되므로 계획의 이름을 맞춘다.
+    query("UPDATE spend_meta SET value = replace(value, '가은행', '광주은행') WHERE key = 'plan'").execute(&h.pool).await.unwrap();
+    let out = crate::spend_notices::apply(&h.pool, None, &text, at("2026-11-29T09:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!(out.kind, "loan_due");
+    // 금액 61,000은 계획의 어느 항목과도 같지 않아 처음엔 못 찾는다 → 안내 금액과 같은 항목을 계획에 두고 다시.
+    assert!(out.matched.is_empty());
+    query("UPDATE spend_meta SET value = replace(value, '\"amount\":60000', '\"amount\":61000') WHERE key = 'plan'").execute(&h.pool).await.unwrap();
+    let out = crate::spend_notices::apply(&h.pool, None, &text, at("2026-11-29T09:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!(out.matched, vec!["광주은행 원리금 ①".to_string()]);
+    // 다음 달 안내는 금액이 달라도 끝자리로 같은 대출을 찾는다.
+    let (_, got) = h.admin_get("/spend/checklist?from=2026-12-01&to=2026-12-31").await;
+    let items = got["data"]["items"].as_array().unwrap();
+    let a = items.iter().find(|i| i["title"] == "광주은행 원리금 ①").unwrap();
+    assert_eq!(a["amount"], 61_000);
+}
+
+#[tokio::test]
+async fn ibk_notice_matches_by_the_loan_number_and_overrides_the_amount() {
+    let h = notice_harness().await;
+    let text = "[IBK기업은행_대출이자안내]\n○ 대출계좌: 000-***000-11-22222\n○ 이자납부일: 2026 .12.10\n○ 금액: 100,109원(원금: 100,000원 이자: 109원)\n";
+    query("UPDATE spend_meta SET value = replace(value, '나은행', '기업은행') WHERE key = 'plan'").execute(&h.pool).await.unwrap();
+    let out = crate::spend_notices::apply(&h.pool, None, text, at("2026-12-08T09:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!(out.matched, vec!["기업은행 원리금(1122222)".to_string()]);
+    let (_, got) = h.admin_get("/spend/checklist?from=2026-12-01&to=2026-12-31").await;
+    let i = got["data"]["items"].as_array().unwrap().iter().find(|i| i["title"].as_str().unwrap().starts_with("기업은행")).unwrap().clone();
+    assert_eq!(i["amount"], 100_109);
+}
+
+#[tokio::test]
+async fn shinhan_withdrawal_checks_exactly_the_matching_items_and_nothing_else() {
+    let h = notice_harness().await;
+    let w = |amount: &str| format!("출금\n{amount}원 가은행대출관 CMS지급\n12.01 09:30 잔액  5,000원");
+    // 합이 맞는 조합이 없으면 아무것도 하지 않는다.
+    let out = crate::spend_notices::apply(&h.pool, None, &w("12,345"), at("2026-12-01T10:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!((out.kind, out.matched.len()), ("withdrawal_unmatched", 0));
+    // 12/1 두 항목(60,000 + 10,000)의 합과 같으면 둘 다 체크한다. 12/14 항목은 건드리지 않는다.
+    let out = crate::spend_notices::apply(&h.pool, None, &w("70,000"), at("2026-12-01T10:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!(out.kind, "withdrawal_checked");
+    let (_, got) = h.admin_get("/spend/checklist?from=2026-12-01&to=2026-12-31").await;
+    let items = got["data"]["items"].as_array().unwrap();
+    let confirmed: Vec<&str> = items.iter().filter(|i| i["confirmed"] == true).map(|i| i["title"].as_str().unwrap()).collect();
+    assert_eq!(confirmed, vec!["가은행 원리금 ①", "가은행 원리금 ②"]);
+    // 같은 알림이 또 와도 이미 체크된 항목은 후보가 아니라서 더 하지 않는다.
+    let again = crate::spend_notices::apply(&h.pool, None, &w("70,000"), at("2026-12-01T10:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!(again.kind, "withdrawal_unmatched");
+    // 다른 은행(입금 계좌가 신한이 아닌) 항목은 금액이 같아도 후보가 아니다.
+    let none = crate::spend_notices::apply(&h.pool, None, &w("100,400"), at("2026-12-10T10:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!(none.kind, "withdrawal_unmatched");
+}
+
+#[tokio::test]
+async fn notice_endpoint_is_for_spend_keys_and_rejects_unknown_text() {
+    let h = notice_harness().await;
+    let spend_key = h.create_key("spend").await;
+    let dash = h.named_key("d", "dashboard").await;
+    let (status, _) = h.call("post", "/spend/notice", &dash, Some(json!({ "text": "x" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = h.call("post", "/spend/notice", &spend_key, Some(json!({ "text": "그냥 문자" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn shinhan_withdrawal_matches_a_single_item_even_when_the_bank_debits_a_couple_of_days_early() {
+    let h = notice_harness().await;
+    // "다 이자"는 12/14(월)로 계획돼 있고 은행이 12/11(금)에 먼저 뺐다.
+    let text = "출금\n23,000원 대출이자\n12.11 06:02 잔액  5,000원";
+    let out = crate::spend_notices::apply(&h.pool, None, text, at("2026-12-11T07:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!((out.kind, out.matched), ("withdrawal_checked", vec!["다 이자".to_string()]));
+}
+
+#[tokio::test]
+async fn shinhan_withdrawal_with_the_right_amount_but_the_wrong_destination_is_not_checked() {
+    let h = notice_harness().await;
+    // 금액은 "다 이자"(23,000원)와 같지만 받는 곳이 본인 이체·가맹점이면 체크하지 않는다.
+    for desc in ["홍길동 입출금(0000)", "스타벅스", ""] {
+        let text = format!("출금\n23,000원 {desc}\n12.14 06:02 잔액  5,000원");
+        let out = crate::spend_notices::apply(&h.pool, None, &text, at("2026-12-14T07:00:00+09:00")).await.unwrap().unwrap();
+        assert_eq!(out.kind, "withdrawal_unmatched", "desc={desc:?}");
+    }
+    let (_, got) = h.admin_get("/spend/checklist?from=2026-12-01&to=2026-12-31").await;
+    assert!(got["data"]["items"].as_array().unwrap().iter().all(|i| i["confirmed"] == false));
+}
+
+#[tokio::test]
+async fn notice_endpoint_joins_a_separate_title_with_the_body() {
+    let h = notice_harness().await;
+    let key = h.create_key("spend").await;
+    // 본문만 보내면 "출금" 줄이 없어 읽을 수 없지만, 제목을 따로 보내면 읽는다(맞는 항목이 없어도 400이 아니다).
+    let body_only = json!({ "text": "23,000원 대출이자\n12.14 06:02 잔액  5,000원" });
+    let (status, _) = h.call("post", "/spend/notice", &key, Some(body_only.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, got) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "출금", "text": "23,000원 대출이자\n12.14 06:02 잔액  5,000원" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(got["data"]["kind"].as_str().unwrap().starts_with("withdrawal"));
+}

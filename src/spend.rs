@@ -217,6 +217,18 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
             action TEXT NOT NULL,
             summary TEXT NOT NULL
         )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_notice (
+            notice_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bank TEXT NOT NULL,
+            loan_ref TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            principal INTEGER,
+            interest INTEGER,
+            total INTEGER NOT NULL,
+            title_key TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE (bank, loan_ref, due_date)
+        )"#,
         r#"CREATE TABLE IF NOT EXISTS spend_check (
             check_key TEXT NOT NULL,
             actor TEXT NOT NULL,
