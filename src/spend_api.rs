@@ -196,6 +196,8 @@ pub struct Checklist {
     pub can_approve: bool,
     /// 이 키의 표시 이름(승인자일 때)
     pub me: Option<String>,
+    /// true면 한 사람이 체크만 하는 단순 방식(승인자·2인 승인 없음)
+    pub simple: bool,
 }
 
 #[derive(Debug, serde::Deserialize, Object)]
@@ -506,11 +508,19 @@ impl SpendApi {
 
     async fn set_check(&self, user: &AuthenticatedUser, key: &str, approve: bool) -> poem::Result<Json<ApiResponse<serde_json::Value>>> {
         self.require(user, &["checklist:approve"]).await?;
-        let approvers = spend::approvers(&self.state.db).await.map_err(db_error)?;
+        let dual = spend::checklist_dual(&self.state.db).await.map_err(db_error)?;
         let name = spend::key_name(&self.state.db, user.api_key_id).await;
-        let Some(me) = name.as_ref().and_then(|n| approvers.iter().find(|a| &a.key == n)) else {
-            return Err(poem::Error::from_string("승인자로 등록된 키만 승인할 수 있습니다.", StatusCode::FORBIDDEN));
+        // 단순 방식은 승인자 등록이 필요 없다(권한 `checklist:approve`만). 2인 방식은 등록된 승인자만.
+        let actor_key = if dual {
+            let approvers = spend::approvers(&self.state.db).await.map_err(db_error)?;
+            let Some(me) = name.as_ref().and_then(|n| approvers.iter().find(|a| &a.key == n)) else {
+                return Err(poem::Error::from_string("승인자로 등록된 키만 승인할 수 있습니다.", StatusCode::FORBIDDEN));
+            };
+            me.key.clone()
+        } else {
+            spend::SINGLE_CHECK_ACTOR.to_string()
         };
+        let audit_actor = name.clone().unwrap_or_else(|| user.user_id.clone());
         // 키는 실제 체크리스트 회차여야 한다(`제목|일정 날짜`).
         let nominal = key.rsplit_once('|').and_then(|(_, d)| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).ok_or_else(|| bad_request("key 모양이 올바르지 않습니다."))?;
         let json = spend::plan_json(&self.state.db).await.map_err(db_error)?.unwrap_or_default();
@@ -518,9 +528,10 @@ impl SpendApi {
         if !known {
             return Err(bad_request("체크리스트에 없는 회차입니다."));
         }
-        spend::set_approval(&self.state.db, key, &me.key, approve).await.map_err(db_error)?;
+        spend::set_approval(&self.state.db, key, &actor_key, approve).await.map_err(db_error)?;
         let title = key.rsplit_once('|').map_or(key, |(t, _)| t);
-        spend::audit(&self.state.db, &format!("키:{}", me.key), if approve { "출납 승인" } else { "출납 승인 취소" }, &format!("{title} {nominal}")).await;
+        let (on, off) = if dual { ("출납 승인", "출납 승인 취소") } else { ("출납 체크", "출납 체크 해제") };
+        spend::audit(&self.state.db, &format!("키:{audit_actor}"), if approve { on } else { off }, &format!("{title} {nominal}")).await;
         Ok(Json(ApiResponse { status: true, data: Some(serde_json::json!({ "key": key, "approved": approve })), message: None }))
     }
 }
@@ -726,6 +737,18 @@ impl SpendApi {
         let occ = spend::checklist_occurrences(&json, from, to);
         let keys: Vec<String> = occ.iter().map(|o| o.key.clone()).collect();
         let approvals = spend::check_approvals(&self.state.db, &keys).await.map_err(db_error)?;
+        if !spend::checklist_dual(&self.state.db).await.map_err(db_error)? {
+            // 단순 방식: 체크 한 줄(누가 체크해도 같은 줄), 확정 = 체크됨.
+            let can = self.has(&guard.0, "checklist:approve").await?;
+            let items = occ
+                .into_iter()
+                .map(|o| {
+                    let checked = approvals.get(&o.key).is_some_and(|g| g.iter().any(|(actor, _)| actor == spend::SINGLE_CHECK_ACTOR));
+                    ChecklistItem { key: o.key, title: o.title, amount: o.amount, nominal: o.nominal.to_string(), actual: o.actual.to_string(), pay_to: o.pay_to, approvals: vec![], confirmed: checked, approved_by_me: checked }
+                })
+                .collect();
+            return Ok(Json(ApiResponse { status: true, data: Some(Checklist { items, can_approve: can, me: None, simple: true }), message: None }));
+        }
         let approvers = spend::approvers(&self.state.db).await.map_err(db_error)?;
         let me_actor = spend::key_name(&self.state.db, guard.0.api_key_id).await;
         let me = me_actor.as_ref().and_then(|n| approvers.iter().find(|a| &a.key == n));
@@ -742,7 +765,7 @@ impl SpendApi {
                 ChecklistItem { key: o.key, title: o.title, amount: o.amount, nominal: o.nominal.to_string(), actual: o.actual.to_string(), pay_to: o.pay_to, approvals: list, confirmed, approved_by_me }
             })
             .collect();
-        Ok(Json(ApiResponse { status: true, data: Some(Checklist { items, can_approve: me.is_some(), me: me.map(|m| m.label.clone()) }), message: None }))
+        Ok(Json(ApiResponse { status: true, data: Some(Checklist { items, can_approve: me.is_some(), me: me.map(|m| m.label.clone()), simple: false }), message: None }))
     }
 
     /// 회차 하나에 내 승인을 남긴다(이미 했으면 그대로). 승인자로 등록된 키만 할 수 있다.

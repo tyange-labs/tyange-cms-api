@@ -898,6 +898,7 @@ async fn checklist_is_confirmed_only_when_every_approver_approves() {
     .await;
     let list = "/spend/checklist?from=2026-12-01&to=2026-12-31";
 
+    query("INSERT INTO spend_meta (key, value) VALUES ('checklist_mode', 'dual')").execute(&h.pool).await.unwrap();
     // 승인자가 정해지기 전에는 아무도 확정할 수 없다.
     let (status, _) = h.call("post", "/spend/checklist/approve", &a, Some(json!({ "key": "원리금 가|2026-12-10" }))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1291,4 +1292,34 @@ async fn old_etc_category_becomes_unsorted_and_its_limit_becomes_the_reserve() {
     assert_eq!(rule, "미분류");
     assert_eq!(spend::month_limit(&h.pool, "예비비").await.unwrap(), Some(70_000));
     assert_eq!(spend::month_limit(&h.pool, "기타").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn checklist_defaults_to_a_single_shared_checkbox() {
+    let h = harness(None).await;
+    let a = h.named_key("key-a", "dashboard").await;
+    let b = h.named_key("key-b", "dashboard").await;
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [
+            { "date": "2026-12-10", "title": "원리금 가", "amount": 1000, "kind": "info", "repeat": "monthly", "checklist": true }
+        ] }),
+    )
+    .await;
+    let list = "/spend/checklist?from=2026-12-01&to=2026-12-31";
+    let key = json!({ "key": "원리금 가|2026-12-10" });
+
+    // 승인자 등록 없이도 체크할 수 있고, 한 번 체크하면 바로 확정이다.
+    let (_, got) = h.call("get", list, &a, None).await;
+    assert_eq!((got["data"]["simple"].as_bool(), got["data"]["can_approve"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(got["data"]["items"][0]["confirmed"], false);
+    let (status, _) = h.call("post", "/spend/checklist/approve", &a, Some(key.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    // 다른 키로 봐도 같은 체크이고, 어느 쪽에서든 해제할 수 있다.
+    let (_, got) = h.call("get", list, &b, None).await;
+    assert_eq!((got["data"]["items"][0]["confirmed"].as_bool(), got["data"]["items"][0]["approved_by_me"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(got["data"]["items"][0]["approvals"].as_array().unwrap().len(), 0);
+    h.call("post", "/spend/checklist/unapprove", &b, Some(key)).await;
+    let (_, got) = h.call("get", list, &a, None).await;
+    assert_eq!(got["data"]["items"][0]["confirmed"], false);
 }
