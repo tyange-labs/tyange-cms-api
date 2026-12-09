@@ -277,6 +277,25 @@ pub struct Recommendations {
     /// 기준 기간 중 데이터가 덮는 날수
     pub covered_days: i64,
     pub items: Vec<RecommendationItem>,
+    /// 추천 예비비(카테고리 추천 합의 10%)
+    pub reserve_suggested: i64,
+    pub reserve_current: Option<i64>,
+}
+
+#[derive(Debug, Object)]
+pub struct ReserveUse {
+    pub category: String,
+    pub amount: i64,
+}
+
+#[derive(Debug, Object)]
+pub struct ReserveView {
+    /// 예비비 한도가 정해져 있는지(false면 나머지는 0)
+    pub set: bool,
+    pub limit: i64,
+    pub used: i64,
+    pub remaining: i64,
+    pub uses: Vec<ReserveUse>,
 }
 
 #[derive(Debug, serde::Deserialize, Object)]
@@ -764,6 +783,17 @@ impl SpendApi {
         }))
     }
 
+    /// 이번 달 예비비 현황(한도·사용·잔여와 충당한 내역).
+    #[oai(path = "/spend/reserve", method = "get")]
+    async fn get_reserve(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<ReserveView>>> {
+        self.require(&guard.0, &["budgets:read", "budgets:write"]).await?;
+        let view = match spend::reserve_status(&self.state.db, Utc::now()).await.map_err(db_error)? {
+            Some(r) => ReserveView { set: true, limit: r.limit, used: r.used, remaining: r.remaining, uses: r.uses.into_iter().map(|(category, amount)| ReserveUse { category, amount }).collect() },
+            None => ReserveView { set: false, limit: 0, used: 0, remaining: 0, uses: vec![] },
+        };
+        Ok(Json(ApiResponse { status: true, data: Some(view), message: None }))
+    }
+
     /// 최근 90일 소비로 카테고리별 월 예산을 추천한다(결제 기록 + 기준 데이터).
     #[oai(path = "/spend/budget-recommendation", method = "get")]
     async fn get_recommendation(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<Recommendations>>> {
@@ -776,7 +806,7 @@ impl SpendApi {
             .collect();
         Ok(Json(ApiResponse {
             status: true,
-            data: Some(Recommendations { window_start: set.window_start.to_string(), window_end: set.window_end.to_string(), covered_days: set.covered_days, items }),
+            data: Some(Recommendations { window_start: set.window_start.to_string(), window_end: set.window_end.to_string(), covered_days: set.covered_days, items, reserve_suggested: set.reserve_suggested, reserve_current: set.reserve_current }),
             message: None,
         }))
     }

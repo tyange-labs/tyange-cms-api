@@ -200,7 +200,7 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
 - **인증은 API 키의 새 역할 `spend`**(사용자 결정 — 기존 키 발급 기능 재사용). `POST /spend`는 `spend`·`admin` 키만. `spend` 키는 글·이미지 쓰기(`ensure_content_writer` 허용 목록)·`/spend/summary`·키 관리 전부 403이라 새도 피해가 결제 기록 오염에 그친다.
   발급: tyange-cms `/api-keys` 또는 `POST /admin/api-keys {name, role: "spend"}`. 단축어 헤더는 `Authorization: Bearer tyk_…`.
 - `GET /spend/summary`: 관리자만. 이번 달(KST) 카테고리별 누적·퍼센트·단계, 이번 주(월요일 시작) 전체 합계.
-- 분류: 가맹점명(대소문자 무시)에 키워드가 포함되면 그 카테고리, 여러 개면 **가장 긴 키워드**(`쿠팡이츠`=배달이 `쿠팡`=쇼핑을 이김), 없으면 `기타`. `CU`처럼 짧은 키워드는 다른 단어에 우연히 맞을 수 있다.
+- 분류: 가맹점명(대소문자 무시)에 키워드가 포함되면 그 카테고리, 여러 개면 **가장 긴 키워드**(`쿠팡이츠`=배달이 `쿠팡`=쇼핑을 이김), 없으면 `미분류`. `CU`처럼 짧은 키워드는 다른 단어에 우연히 맞을 수 있다.
 - 단계: 월 누적 ≥ 한도의 80% → `⚠️ 한도 임박`, ≥ 한도 → `🚨 한도 초과!`(정수 비교). 한도 행이 없는 카테고리는 접두어 없이 "(한도 없음)".
 - 텔레그램: `TELEGRAM_BOT_TOKEN`(GitHub secret)·`TELEGRAM_CHAT_ID`(GitHub vars, 개인 채팅 id — 혜원과 그룹으로 바꾸려면 이 값만) 둘 다 있을 때만 켜진다. 전송 실패는 요청을 실패시키지 않고 `notified:false`로만 알린다
   (단축어가 재시도하면 같은 결제가 두 번 쌓이기 때문). 오류 로그에는 토큰이 든 URL을 찍지 않는다.
@@ -542,3 +542,5 @@ tyange-cms 쪽에서 실제 백엔드 없이 Prism 같은 도구로 mocking하�
   두 필드 삭제, `body_markdown: String` 추가. 운영 DB는 `scripts/migrate_featured_body.sh`로
   변환: `trim(summary) + "\n\n" + trim(highlights_markdown)` (한쪽 비면 나머지만), 두 옛 키 삭제, 멱등.
   tyange-cms 에디터는 두 PortfolioMarkdownField → 하나로, tyange-dev는 `bodyHtml` 한 번 렌더.
+
+- **예비비(국가 예산의 예비비 개념 도입, 2026-12-09, `feat/reserve`)**: 사용자 제안 — '기타'는 예기치 못한 지출이라 예비비가 맞다. 국가재정법 제22조(예측할 수 없는 예산 외 지출·예산 초과 지출용, 일반회계 총액의 1% 이내, 기존 예산으로 충당하기 어려울 때만 사용)를 개인 예산에 옮겼다. ① 분류 규칙에 안 걸린 결제의 이름 `기타`→**`미분류`**(`DEFAULT_CATEGORY`, 예산이 아니라 정리할 대상, 한도 없음). ② **`예비비`**(`RESERVE_CATEGORY`)는 결제가 분류되는 카테고리가 아니라 `spend_limit`의 한도 한 줄로만 있다. `init_db`가 결제·규칙·기준 데이터의 `기타`를 `미분류`로, 예전 `기타` 한도를 `예비비` 한도로 옮긴다(여러 번 실행해도 같다). 시드 한도도 `예비비` 10만. ③ **예비비 잔여**(`spend::reserve_status`, 이번 달·KST) = 한도 − (한도 있는 카테고리가 한도를 넘긴 만큼의 합 + 미분류 지출). 알림은 결제가 한도를 넘겼거나 미분류일 때 마지막 줄에 `예비비 {잔여}원 / {한도}원`을 붙인다. `GET /spend/reserve`(`budgets:read`/`write`)가 한도·사용·잔여·충당 내역(카테고리·금액)을 준다. ④ **예산 추천**은 카테고리에서 `미분류`·`예비비`를 빼고, `reserve_suggested` = 카테고리 추천 합의 `RESERVE_PERCENT`(10)% 5,000원 단위 올림과 `reserve_current`를 함께 준다(API·MCP `get_budget_recommendation`). MCP `apply_budget_recommendation`은 예비비 추천도 같이 등록한다. ⑤ `get_cycle_analysis_data`에 `reserve`(한도·사용·잔여·충당 내역, 그 주기 기준)가 있어 평가 보고서가 예비비 사용 명세를 쓸 수 있다.

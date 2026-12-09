@@ -880,7 +880,7 @@ impl CmsTools {
     }
 
     #[tool(
-        description = "최근 90일 소비(결제 기록 + 예전 카드 명세서 기준 데이터)로 카테고리별 월 예산을 추천한다: 월 환산 평균, 추천 예산(평균 + 10% 여유, 5,000원 단위 올림), 지금 한도, 데이터가 덮는 날수.",
+        description = "최근 90일 소비(결제 기록 + 예전 카드 명세서 기준 데이터)로 카테고리별 월 예산을 추천한다: 월 환산 평균, 추천 예산(평균 + 10% 여유, 5,000원 단위 올림), 지금 한도, 데이터가 덮는 날수. reserve 는 예비비(카테고리 추천 합의 10%)의 추천액과 지금 한도다.",
         annotations(read_only_hint = true)
     )]
     async fn get_budget_recommendation(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
@@ -889,11 +889,11 @@ impl CmsTools {
         }
         let set = spend_reports::recommend(&self.state.db, chrono::Utc::now()).await.map_err(internal)?;
         let items: Vec<_> = set.items.iter().map(|r| serde_json::json!({ "category": r.category, "average_monthly": r.average_monthly, "suggested": r.suggested, "current_limit": r.current_limit })).collect();
-        Ok(ok_json(serde_json::json!({ "window": { "start": set.window_start.to_string(), "end": set.window_end.to_string(), "covered_days": set.covered_days }, "items": items })))
+        Ok(ok_json(serde_json::json!({ "window": { "start": set.window_start.to_string(), "end": set.window_end.to_string(), "covered_days": set.covered_days }, "reserve": { "suggested": set.reserve_suggested, "current_limit": set.reserve_current }, "items": items })))
     }
 
     #[tool(
-        description = "추천 예산(get_budget_recommendation 의 suggested)을 그대로 카테고리 예산으로 등록한다. categories 를 생략하면 추천 금액이 있는 카테고리 전부. 이전 한도를 함께 돌려준다. 사용자가 추천대로 등록하라고 분명히 말했을 때만 쓴다.",
+        description = "추천 예산(get_budget_recommendation 의 suggested)을 그대로 카테고리 예산으로 등록한다. categories 를 생략하면 추천 금액이 있는 카테고리 전부와 예비비(카테고리 추천 합의 10%, categories 에 `예비비`를 넣어도 된다). 이전 한도를 함께 돌려준다. 사용자가 추천대로 등록하라고 분명히 말했을 때만 쓴다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
     )]
     async fn apply_budget_recommendation(
@@ -913,6 +913,10 @@ impl CmsTools {
             }
             let before = spend::set_limit(&self.state.db, &r.category, Some(r.suggested)).await.map_err(internal)?;
             changes.push(serde_json::json!({ "category": r.category, "previous": before, "limit": r.suggested }));
+        }
+        if set.reserve_suggested > 0 && args.categories.as_ref().is_none_or(|c| c.iter().any(|x| x.trim() == spend::RESERVE_CATEGORY)) {
+            let before = spend::set_limit(&self.state.db, spend::RESERVE_CATEGORY, Some(set.reserve_suggested)).await.map_err(internal)?;
+            changes.push(serde_json::json!({ "category": spend::RESERVE_CATEGORY, "previous": before, "limit": set.reserve_suggested }));
         }
         let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
         spend::audit(&self.state.db, &format!("MCP {actor}"), "추천 예산 등록", &format!("카테고리 {}건", changes.len())).await;

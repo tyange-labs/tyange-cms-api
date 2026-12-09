@@ -12,8 +12,13 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeZone
 use poem::Result;
 use sqlx::{query, query_as, query_scalar, SqlitePool};
 
-pub const DEFAULT_CATEGORY: &str = "기타";
-/// 단축어가 가맹점명을 비워 보낸 결제에 붙이는 이름(카테고리는 `기타`).
+/// 분류 규칙에 걸리지 않은 결제가 들어가는 이름(예전 `기타`). 예산이 아니라 정리할 대상이다.
+pub const DEFAULT_CATEGORY: &str = "미분류";
+/// 예산 안의 예비비(국가재정법 제22조의 예비비에 해당). 결제가 분류되는 카테고리가 아니라 한도 한 줄로만 존재한다.
+pub const RESERVE_CATEGORY: &str = "예비비";
+/// 추천 예비비 = 카테고리 추천 예산 합의 이 비율(%).
+pub const RESERVE_PERCENT: i64 = 10;
+/// 단축어가 가맹점명을 비워 보낸 결제에 붙이는 이름(카테고리는 `미분류`).
 pub const UNKNOWN_MERCHANT: &str = "가맹점 미확인";
 /// 한도의 이 비율(%) 이상이면 "임박".
 pub const WARN_PERCENT: i64 = 80;
@@ -26,7 +31,7 @@ const SEED_LIMITS: [(&str, i64); 6] = [
     ("배달", 80_000),
     ("택시", 30_000),
     ("쇼핑", 100_000),
-    (DEFAULT_CATEGORY, 100_000),
+    (RESERVE_CATEGORY, 100_000),
 ];
 
 /// 초기 분류 규칙(`spending_alert.gs`에서 가져옴). 여러 키워드가 맞으면 가장 긴 키워드가 이긴다.
@@ -265,6 +270,17 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
         "UPDATE spend_baseline SET category = '카페' WHERE category = '커피'",
         "DELETE FROM spend_limit WHERE category = '커피' AND EXISTS (SELECT 1 FROM spend_limit WHERE category = '카페')",
         "UPDATE spend_limit SET category = '카페' WHERE category = '커피'",
+    ] {
+        query(sql).execute(pool).await.map_err(InternalServerError)?;
+    }
+
+    // `기타` → `미분류`(분류 대기). 예전 `기타` 한도는 예비비 한도로 옮긴다(2026-12-09 사용자 결정). 여러 번 실행해도 안전하다.
+    for sql in [
+        "UPDATE spend_log SET category = '미분류' WHERE category = '기타'",
+        "UPDATE spend_rule SET category = '미분류' WHERE category = '기타'",
+        "UPDATE spend_baseline SET category = '미분류' WHERE category = '기타'",
+        "DELETE FROM spend_limit WHERE category = '기타' AND EXISTS (SELECT 1 FROM spend_limit WHERE category = '예비비')",
+        "UPDATE spend_limit SET category = '예비비' WHERE category = '기타'",
     ] {
         query(sql).execute(pool).await.map_err(InternalServerError)?;
     }
@@ -710,6 +726,15 @@ pub async fn record(
         balance,
     });
     let level = month_limit.map_or(Level::Normal, |l| level(month_total, l));
+    // 한도를 넘겼거나 미분류인 결제는 예비비에서 나가므로 잔여를 덧붙인다.
+    let message = if new.amount > 0 && (level == Level::Over || category == DEFAULT_CATEGORY) {
+        match reserve_status(pool, new.spent_at).await? {
+            Some(r) => format!("{message}\n예비비 {}원 / {}원", format_won(r.remaining), format_won(r.limit)),
+            None => message,
+        }
+    } else {
+        message
+    };
 
     let notified = match (telegram, new.notify) {
         (Some(telegram), true) => match telegram.send(&message).await {
@@ -801,7 +826,7 @@ pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec
     let total_of = |category: &str| totals.iter().find(|(c, _)| c == category).map_or(0, |(_, t)| *t);
 
     let mut rows: Vec<CategoryRow> = Vec::new();
-    for (category, amount) in &limits {
+    for (category, amount) in limits.iter().filter(|(c, _)| c != RESERVE_CATEGORY) {
         let total = total_of(category);
         rows.push(CategoryRow {
             category: category.clone(),
@@ -845,6 +870,38 @@ pub async fn list_range(pool: &SqlitePool, from_utc: &str, to_utc: &str, limit: 
     .bind(limit)
     .fetch_all(pool)
     .await
+}
+
+/// 이번 달 예비비 현황. 사용액 = 한도가 있는 카테고리가 한도를 넘긴 만큼의 합 + 미분류 지출(0 미만은 0).
+pub struct ReserveStatus {
+    pub limit: i64,
+    pub used: i64,
+    /// 한도 − 사용(마이너스면 예비비를 넘겨 쓴 것)
+    pub remaining: i64,
+    /// 예비비로 충당한 내역(카테고리, 금액), 큰 순
+    pub uses: Vec<(String, i64)>,
+}
+
+/// 예비비 한도가 없으면 `None`.
+pub async fn reserve_status(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<ReserveStatus>> {
+    let Some(limit) = month_limit(pool, RESERVE_CATEGORY).await? else { return Ok(None) };
+    let mut uses = Vec::new();
+    for (category, cap) in all_limits(pool).await? {
+        if category == RESERVE_CATEGORY || category == DEFAULT_CATEGORY {
+            continue;
+        }
+        let over = month_total(pool, now, &category).await? - cap;
+        if over > 0 {
+            uses.push((category, over));
+        }
+    }
+    let unsorted = month_total(pool, now, DEFAULT_CATEGORY).await?;
+    if unsorted > 0 {
+        uses.push((DEFAULT_CATEGORY.to_string(), unsorted));
+    }
+    uses.sort_by(|a, b| b.1.cmp(&a.1));
+    let used: i64 = uses.iter().map(|u| u.1).sum();
+    Ok(Some(ReserveStatus { limit, used, remaining: limit - used, uses }))
 }
 
 /// 카테고리 월 한도 전부(등록 순서).
@@ -1846,7 +1903,7 @@ mod tests {
     #[test]
     fn long_merchant_is_truncated_with_ellipsis() {
         let input = AlertInput {
-            category: "기타",
+            category: "미분류",
             amount: 1_000,
             merchant: "가나다라마바사아자차카타파하가나다라마바사아자차",
             month_total: 1_000,
@@ -1854,7 +1911,7 @@ mod tests {
             week_total: 1_000,
             balance: None,
         };
-        assert!(build_message(&input).starts_with("기타 1,000원 (가나다라마바사아자차카타파하가나다라마바…)"));
+        assert!(build_message(&input).starts_with("미분류 1,000원 (가나다라마바사아자차카타파하가나다라마바…)"));
     }
 
     fn kst_at(s: &str) -> DateTime<Utc> {
