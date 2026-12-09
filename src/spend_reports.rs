@@ -239,6 +239,13 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
         .bind(&to)
         .fetch_all(pool)
         .await?;
+    // 분류 규칙에 걸리지 않아 `기타`로 들어간 가맹점(이름과 횟수만 — 금액은 싣지 않는다). Claude가 규칙 추가를 제안하는 데 쓴다.
+    let uncategorized: Vec<(String, i64)> = query_as("SELECT merchant, COUNT(*) FROM spend_log WHERE spent_at >= ? AND spent_at < ? AND category = ? GROUP BY merchant ORDER BY COUNT(*) DESC, merchant LIMIT 30")
+        .bind(&from)
+        .bind(&to)
+        .bind(spend::DEFAULT_CATEGORY)
+        .fetch_all(pool)
+        .await?;
     let refunds: (i64, i64) = query_as("SELECT COALESCE(SUM(-amount), 0), COUNT(*) FROM spend_log WHERE spent_at >= ? AND spent_at < ? AND amount < 0").bind(&from).bind(&to).fetch_one(pool).await?;
 
     // 앞의 두 주기(결제 기록 + 기준 데이터)와 비교한다.
@@ -265,6 +272,7 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
         "weekday": weekday.iter().map(|(w, t, n)| json!({ "weekday": names[w.parse::<usize>().unwrap_or(0) % 7], "total": t, "count": n })).collect::<Vec<_>>(),
         "largest_payments": top.iter().map(|(m, a, at, c)| json!({ "merchant": m, "amount": a, "at": at, "category": c })).collect::<Vec<_>>(),
         "repeat_merchants": repeats.iter().map(|(m, n, t, c)| json!({ "merchant": m, "count": n, "total": t, "category": c })).collect::<Vec<_>>(),
+        "uncategorized_merchants": uncategorized.iter().map(|(m, n)| json!({ "merchant": m, "count": n })).collect::<Vec<_>>(),
         "previous_cycles": previous,
         "budget_recommendation": {
             "window": { "start": rec.window_start.to_string(), "end": rec.window_end.to_string(), "covered_days": rec.covered_days },

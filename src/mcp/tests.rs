@@ -1414,6 +1414,8 @@ async fn analysis_data_and_report_tools_round_trip() {
     assert_eq!(cats[0]["category"], "편의점");
     assert_eq!(cats[0]["total"], 8_000);
     assert_eq!(data["largest_payments"][0]["amount"], 6_000);
+    let unc = data["uncategorized_merchants"].as_array().unwrap();
+    assert!(unc.iter().all(|m| m.get("amount").is_none()), "분류 제안용 목록에는 금액이 없다");
     assert_eq!(data["previous_cycles"].as_array().unwrap().len(), 2);
 
     // 결제 기록이 시작되기 전 구간은 기준 데이터가 채운다(일할 환산).
