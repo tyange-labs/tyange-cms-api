@@ -201,6 +201,20 @@ pub struct Checklist {
 }
 
 #[derive(Debug, serde::Deserialize, Object)]
+pub struct NoticeRequest {
+    /// 은행 알림 원문(광주은행 알림톡, 기업은행 문자, 신한 앱 출금 알림)
+    pub text: String,
+}
+
+#[derive(Debug, Object)]
+pub struct NoticeResult {
+    /// loan_due(대출 사전 안내) · withdrawal_checked(출금 알림으로 자동 체크) · withdrawal_unmatched(맞는 항목 없음) · ignored
+    pub kind: String,
+    pub message: String,
+    pub matched: Vec<String>,
+}
+
+#[derive(Debug, serde::Deserialize, Object)]
 pub struct ApproveRequest {
     pub key: String,
 }
@@ -600,6 +614,19 @@ impl SpendApi {
         }))
     }
 
+    /// 은행 알림 원문을 읽는다. 대출 사전 안내는 체크리스트 금액을 안내 금액으로 바꾸고, 신한 출금 알림은 맞는 회차를 자동 체크한다. `spend` 키와 관리자만.
+    #[oai(path = "/spend/notice", method = "post")]
+    async fn post_notice(&self, guard: AuthGuard, body: Json<NoticeRequest>) -> poem::Result<Json<ApiResponse<NoticeResult>>> {
+        ensure_spend_writer(&guard.0)?;
+        if body.0.text.chars().count() > 4000 {
+            return Err(bad_request("text 는 4000자 이하여야 합니다."));
+        }
+        let Some(out) = crate::spend_notices::apply(&self.state.db, self.telegram.as_ref(), &body.0.text, Utc::now()).await.map_err(db_error)? else {
+            return Err(bad_request("읽을 수 없는 알림 형식입니다."));
+        };
+        Ok(Json(ApiResponse { status: true, data: Some(NoticeResult { kind: out.kind.to_string(), message: out.message, matched: out.matched }), message: None }))
+    }
+
     /// 기간 안의 결제 목록(최신순). `from`·`to`는 한국 날짜 `YYYY-MM-DD`이고 `to`는 포함하지 않는다. 관리자·대시보드 키 전용.
     #[oai(path = "/spend", method = "get")]
     async fn list_spends(
@@ -734,7 +761,14 @@ impl SpendApi {
         self.require(&guard.0, &["checklist:read"]).await?;
         let (from, to) = spend::checklist_range(Utc::now(), from.0.as_deref(), to.0.as_deref()).map_err(|m| bad_request(&m))?;
         let json = spend::plan_json(&self.state.db).await.map_err(db_error)?.unwrap_or_default();
-        let occ = spend::checklist_occurrences(&json, from, to);
+        let mut occ = spend::checklist_occurrences(&json, from, to);
+        // 대출 사전 안내가 온 회차는 계획 금액 대신 안내 금액(실제 금액)을 쓴다.
+        let notices = crate::spend_notices::matched_amounts(&self.state.db, from - chrono::Duration::days(7), to + chrono::Duration::days(7)).await.map_err(db_error)?;
+        for o in occ.iter_mut() {
+            if let Some(n) = notices.iter().rev().find(|n| n.0 == o.title && (n.1 - o.actual).num_days().abs() <= 3) {
+                o.amount = n.2;
+            }
+        }
         let keys: Vec<String> = occ.iter().map(|o| o.key.clone()).collect();
         let approvals = spend::check_approvals(&self.state.db, &keys).await.map_err(db_error)?;
         if !spend::checklist_dual(&self.state.db).await.map_err(db_error)? {
