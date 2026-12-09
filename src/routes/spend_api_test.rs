@@ -152,7 +152,7 @@ async fn a_spend_key_records_classifies_and_notifies() {
 
     // 다른 카테고리는 따로 센다.
     let (_, body) = h.spend(&key, json!({ "merchant": "스타벅스", "amount": 4500 })).await;
-    assert_eq!(body["data"]["category"], "커피");
+    assert_eq!(body["data"]["category"], "카페");
     assert_eq!(body["data"]["month_total"], 4500);
     assert_eq!(body["data"]["week_total"], 5000 + 77_000 + 18_000 + 4500);
 
@@ -279,10 +279,10 @@ async fn summary_lists_limits_and_unlimited_categories() {
 #[tokio::test]
 async fn reinit_keeps_user_edits_to_limits_and_rules() {
     let h = harness(None).await;
-    query("UPDATE spend_limit SET monthly_limit = 50000 WHERE category = '커피'").execute(&h.pool).await.unwrap();
+    query("UPDATE spend_limit SET monthly_limit = 50000 WHERE category = '카페'").execute(&h.pool).await.unwrap();
     query("DELETE FROM spend_rule WHERE keyword = '다이소'").execute(&h.pool).await.unwrap();
     init_db(&h.pool).await.unwrap();
-    let limit: i64 = query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = '커피'")
+    let limit: i64 = query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = '카페'")
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -302,7 +302,7 @@ async fn seed_v2_applies_once_to_an_already_seeded_database() {
     query("DELETE FROM spend_rule WHERE keyword IN ('씨유', '약국', '네이버페이')").execute(&h.pool).await.unwrap();
     query("DELETE FROM spend_limit WHERE category IN ('의료', '간편결제')").execute(&h.pool).await.unwrap();
     query("DELETE FROM spend_meta").execute(&h.pool).await.unwrap();
-    query("UPDATE spend_limit SET monthly_limit = 55000 WHERE category = '커피'").execute(&h.pool).await.unwrap();
+    query("UPDATE spend_limit SET monthly_limit = 55000 WHERE category = '카페'").execute(&h.pool).await.unwrap();
 
     init_db(&h.pool).await.unwrap();
     let rule: i64 = query_scalar("SELECT COUNT(*) FROM spend_rule WHERE keyword IN ('씨유', '약국', '네이버페이')")
@@ -315,7 +315,7 @@ async fn seed_v2_applies_once_to_an_already_seeded_database() {
         .await
         .unwrap();
     assert_eq!(limit, 100_000);
-    let coffee: i64 = query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = '커피'")
+    let coffee: i64 = query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = '카페'")
         .fetch_one(&h.pool)
         .await
         .unwrap();
@@ -401,7 +401,7 @@ async fn list_covers_kst_days_with_an_inclusive_start_and_exclusive_end() {
     // KST 12/10은 UTC 12/9 15:00 ~ 12/10 15:00
     insert_at(&h, "2026-12-09 14:59:59", "전날 마지막 초", 1, "기타").await; // KST 12/9 23:59:59 → 밖
     insert_at(&h, "2026-12-09 15:00:00", "12/10 첫 초", 2, "기타").await; // KST 12/10 00:00:00 → 안(포함)
-    insert_at(&h, "2026-12-09 15:30:00", "12/10 자정 직후", 3, "커피").await; // KST 00:30
+    insert_at(&h, "2026-12-09 15:30:00", "12/10 자정 직후", 3, "카페").await; // KST 00:30
     insert_at(&h, "2026-12-10 14:59:59", "12/10 마지막 초", 4, "편의점").await; // KST 23:59:59 → 안
     insert_at(&h, "2026-12-10 15:00:00", "12/11 첫 초", 5, "기타").await; // to=12/11 이면 밖
 
@@ -412,7 +412,7 @@ async fn list_covers_kst_days_with_an_inclusive_start_and_exclusive_end() {
     assert_eq!(merchants, ["12/10 마지막 초", "12/10 자정 직후", "12/10 첫 초"], "최신순, 끝 날짜는 포함하지 않는다");
     assert_eq!(rows[2]["spent_at"], "2026-12-10T00:00:00+09:00", "KST 오프셋 ISO로 돌려준다");
     assert_eq!(rows[0]["spent_at"], "2026-12-10T23:59:59+09:00");
-    assert_eq!(rows[1]["category"], "커피");
+    assert_eq!(rows[1]["category"], "카페");
 }
 
 #[tokio::test]
@@ -461,11 +461,11 @@ async fn dashboard_endpoints_are_admin_only() {
 #[tokio::test]
 async fn limits_endpoint_lists_the_seeded_and_edited_limits() {
     let h = harness(None).await;
-    query("UPDATE spend_limit SET monthly_limit = 123456 WHERE category = '커피'").execute(&h.pool).await.unwrap();
+    query("UPDATE spend_limit SET monthly_limit = 123456 WHERE category = '카페'").execute(&h.pool).await.unwrap();
     let (status, body) = h.admin_get("/spend/limits").await;
     assert_eq!(status, StatusCode::OK);
     let limits = body["data"]["limits"].as_array().unwrap();
-    let coffee = limits.iter().find(|l| l["category"] == "커피").unwrap();
+    let coffee = limits.iter().find(|l| l["category"] == "카페").unwrap();
     assert_eq!(coffee["monthly_limit"], 123456);
     assert!(limits.iter().any(|l| l["category"] == "의료"), "시드 v2 카테고리도 보인다");
 }
@@ -737,12 +737,12 @@ async fn the_alert_carries_the_remaining_money_when_a_plan_exists() {
 #[tokio::test]
 async fn set_limit_is_a_fixed_amount_or_none_and_old_percent_budgets_are_cleared() {
     let h = harness(None).await;
-    spend::set_limit(&h.pool, "커피", Some(50_000)).await.unwrap();
-    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(50_000));
-    spend::set_limit(&h.pool, "커피", Some(30_000)).await.unwrap();
-    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(30_000));
-    spend::set_limit(&h.pool, "커피", None).await.unwrap();
-    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), None);
+    spend::set_limit(&h.pool, "카페", Some(50_000)).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "카페").await.unwrap(), Some(50_000));
+    spend::set_limit(&h.pool, "카페", Some(30_000)).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "카페").await.unwrap(), Some(30_000));
+    spend::set_limit(&h.pool, "카페", None).await.unwrap();
+    assert_eq!(spend::month_limit(&h.pool, "카페").await.unwrap(), None);
 
     // 예전 DB에 남은 퍼센트 예산은 다시 시작할 때 한도 없음으로 되돌아간다.
     query("ALTER TABLE spend_limit ADD COLUMN limit_percent INTEGER").execute(&h.pool).await.unwrap();
@@ -764,11 +764,11 @@ async fn a_negative_amount_records_a_cancellation_that_reduces_totals() {
     assert_eq!(status, StatusCode::OK);
     let data = &body["data"];
     assert_eq!(data["amount"], -3000);
-    assert_eq!(data["category"], "커피", "취소도 같은 가맹점이라 같은 카테고리");
+    assert_eq!(data["category"], "카페", "취소도 같은 가맹점이라 같은 카테고리");
     assert_eq!(data["month_total"], 0, "취소가 이번 달 누적에서 빠진다");
     assert_eq!(data["level"], "normal");
     let message = data["message"].as_str().unwrap();
-    assert!(message.starts_with("↩️ 취소 커피 -3,000원"), "{message}");
+    assert!(message.starts_with("↩️ 취소 카페 -3,000원"), "{message}");
     assert!(sent.lock().unwrap().last().unwrap()["text"].as_str().unwrap().starts_with("↩️ 취소"));
 
     // 숫자 -500도 취소, 0과 부호만 있는 값은 거절하고 저장하지 않는다.
@@ -991,7 +991,7 @@ async fn partner_key_gets_only_the_permissions_the_admin_granted() {
                 "items": [{ "date": "2026-12-13", "title": "통신", "amount": 100, "kind": "info", "pay_to": "은행 1" }] }),
     )
     .await;
-    insert_at(&h, "2026-12-03 01:00:00", "비밀 가맹점", 4000, "커피").await;
+    insert_at(&h, "2026-12-03 01:00:00", "비밀 가맹점", 4000, "카페").await;
     let day = "/spend?from=2026-12-01&to=2026-12-31";
     let granted = |got: &Value| -> Vec<String> {
         got["data"]["permissions"].as_array().unwrap().iter().filter(|s| s["granted"] == true).map(|s| s["id"].as_str().unwrap().to_string()).collect()
@@ -1028,7 +1028,7 @@ async fn partner_key_gets_only_the_permissions_the_admin_granted() {
     // 분석을 켜면 건별(카테고리 포함)이 보이되 가맹점은 여전히 가려진다.
     spend::set_partner_permission(&h.pool, "analysis:read", true).await.unwrap();
     let (_, got) = h.call("get", day, &partner, None).await;
-    assert_eq!((got["data"]["spends"][0]["category"].as_str(), got["data"]["spends"][0]["merchant"].as_str()), (Some("커피"), Some("")));
+    assert_eq!((got["data"]["spends"][0]["category"].as_str(), got["data"]["spends"][0]["merchant"].as_str()), (Some("카페"), Some("")));
     // 요약 카드·결제 내역을 켜면 각각 잔액·가맹점이 보인다.
     spend::set_partner_permission(&h.pool, "kpi:read", true).await.unwrap();
     spend::set_partner_permission(&h.pool, "payments:read", true).await.unwrap();
@@ -1084,7 +1084,7 @@ async fn partner_with_only_the_loan_layer_sees_only_loan_items_and_no_spending()
             { "date": "2026-12-20", "title": "통신", "amount": 100, "kind": "info", "layer": "fixed" } ] }),
     )
     .await;
-    insert_at(&h, "2026-12-03 01:00:00", "비밀 가맹점", 4000, "커피").await;
+    insert_at(&h, "2026-12-03 01:00:00", "비밀 가맹점", 4000, "카페").await;
     spend::set_partner_permission(&h.pool, "calendar:loan", true).await.unwrap();
 
     // 지출은 아예 못 받는다.
@@ -1108,15 +1108,15 @@ async fn recommendation_combines_live_spends_and_baseline_and_rounds_up() {
     let h = harness(None).await;
     let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T12:00:00+09:00").unwrap().with_timezone(&chrono::Utc);
     // 기준 데이터: 9/1~11/24(85일)에 커피 85,000(하루 1,000), 편의점 170,000
-    for (c, a) in [("커피", 85_000), ("편의점", 170_000)] {
+    for (c, a) in [("카페", 85_000), ("편의점", 170_000)] {
         query("INSERT INTO spend_baseline (period_start, period_end, category, amount) VALUES ('2026-09-01', '2026-11-24', ?, ?)").bind(c).bind(a).execute(&h.pool).await.unwrap();
     }
     // 결제 기록은 11/25부터: 커피 15일 동안 15,000
-    insert_at(&h, "2026-11-25 01:00:00", "카페", 15_000, "커피").await;
+    insert_at(&h, "2026-11-25 01:00:00", "카페", 15_000, "카페").await;
     let set = crate::spend_reports::recommend(&h.pool, now).await.unwrap();
     // 기준 기간은 9/11~12/9(90일). 기준 데이터는 9/11~11/24(75일)만 겹치고 결제 기록은 11/25~12/9(15일): 90일 모두 덮인다.
     assert_eq!(set.covered_days, 90);
-    let coffee = set.items.iter().find(|r| r.category == "커피").unwrap();
+    let coffee = set.items.iter().find(|r| r.category == "카페").unwrap();
     // 커피: 기준 85,000 × 75/85 = 75,000 + 15,000 = 90,000 / 90일 × 30 = 30,000/월 → ×1.1 = 33,000 → 35,000
     assert_eq!((coffee.average_monthly, coffee.suggested), (30_000, 35_000));
     let conv = set.items.iter().find(|r| r.category == "편의점").unwrap();
@@ -1171,7 +1171,7 @@ async fn notices_show_the_report_on_the_cycle_start_day_and_the_budget_on_the_fi
 async fn budgets_are_saved_in_bulk_only_with_budgets_write() {
     let h = harness(None).await;
     let partner = h.named_key("p", "partner").await;
-    let body = json!({ "limits": [{ "category": "커피", "monthly_limit": 35000 }, { "category": "택시", "monthly_limit": null }] });
+    let body = json!({ "limits": [{ "category": "카페", "monthly_limit": 35000 }, { "category": "택시", "monthly_limit": null }] });
     let put = |key: String, b: Value| {
         let cli = &h.cli;
         async move { cli.put("/spend/limits").header("Authorization", format!("Bearer {key}")).body_json(&b).send().await.0.status() }
@@ -1179,10 +1179,44 @@ async fn budgets_are_saved_in_bulk_only_with_budgets_write() {
     assert_eq!(put(partner.clone(), body.clone()).await, StatusCode::FORBIDDEN);
     spend::set_partner_permission(&h.pool, "budgets:write", true).await.unwrap();
     assert_eq!(put(partner.clone(), body.clone()).await, StatusCode::OK);
-    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(35_000));
+    assert_eq!(spend::month_limit(&h.pool, "카페").await.unwrap(), Some(35_000));
     assert_eq!(spend::month_limit(&h.pool, "택시").await.unwrap(), None, "금액을 비우면 한도를 없앤다");
     // 범위를 벗어난 값은 거절하고 아무것도 바꾸지 않는다.
-    let bad = json!({ "limits": [{ "category": "커피", "monthly_limit": 1 }, { "category": "쇼핑", "monthly_limit": 0 }] });
+    let bad = json!({ "limits": [{ "category": "카페", "monthly_limit": 1 }, { "category": "쇼핑", "monthly_limit": 0 }] });
     assert_eq!(put(partner.clone(), bad).await, StatusCode::BAD_REQUEST);
-    assert_eq!(spend::month_limit(&h.pool, "커피").await.unwrap(), Some(35_000));
+    assert_eq!(spend::month_limit(&h.pool, "카페").await.unwrap(), Some(35_000));
+}
+
+#[tokio::test]
+async fn coffee_category_is_renamed_to_cafe_everywhere_and_v3_rules_are_seeded() {
+    let h = harness(None).await;
+    // 예전 DB 흉내: 커피 카테고리로 쌓인 결제·규칙·기준 데이터·한도, v2까지만 시드된 상태.
+    query("DELETE FROM spend_meta").execute(&h.pool).await.unwrap();
+    query("DELETE FROM spend_rule WHERE keyword IN ('코리아세븐', '우드스톤', '에프엠제이')").execute(&h.pool).await.unwrap();
+    query("UPDATE spend_rule SET category = '커피' WHERE category = '카페'").execute(&h.pool).await.unwrap();
+    query("DELETE FROM spend_limit WHERE category = '카페'").execute(&h.pool).await.unwrap();
+    query("INSERT INTO spend_limit (category, monthly_limit) VALUES ('커피', 61000)").execute(&h.pool).await.unwrap();
+    insert_at(&h, "2026-12-03 01:00:00", "옛 카페", 4000, "커피").await;
+    query("INSERT INTO spend_baseline (period_start, period_end, category, amount) VALUES ('2026-09-01', '2026-09-30', '커피', 9000)").execute(&h.pool).await.unwrap();
+    query("INSERT INTO spend_meta (key, value) VALUES ('seed_version', '2')").execute(&h.pool).await.unwrap();
+
+    crate::db::init_db(&h.pool).await.unwrap();
+    crate::db::init_db(&h.pool).await.unwrap(); // 여러 번 실행해도 같다
+
+    let n = |sql: &str| {
+        let pool = h.pool.clone();
+        let sql = sql.to_string();
+        async move { query_scalar::<_, i64>(&sql).fetch_one(&pool).await.unwrap() }
+    };
+    for table in ["spend_log", "spend_rule", "spend_baseline", "spend_limit"] {
+        assert_eq!(n(&format!("SELECT COUNT(*) FROM {table} WHERE category = '커피'")).await, 0, "{table}에 커피가 남지 않는다");
+    }
+    assert_eq!(spend::month_limit(&h.pool, "카페").await.unwrap(), Some(61_000), "한도는 이름만 바뀐다");
+    assert_eq!(n("SELECT COUNT(*) FROM spend_log WHERE category = '카페' AND merchant = '옛 카페'").await, 1);
+    // v3 규칙: 상가정보로 확인한 가맹점
+    let rules = spend::load_rules(&h.pool).await.unwrap();
+    assert_eq!(spend::classify("코리아세븐구로공단점", &rules), "편의점");
+    assert_eq!(spend::classify("우드스톤", &rules), "카페");
+    assert_eq!(spend::classify("나이스-에프엠제이인터내셔날", &rules), "쇼핑");
+    assert_eq!(spend::classify("코레일유통자판기", &rules), "기타", "자판기는 기타로 둔다");
 }

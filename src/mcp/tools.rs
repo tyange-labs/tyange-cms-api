@@ -204,7 +204,7 @@ pub struct SetPartnerPermissionArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SetSpendLimitArgs {
-    /// 카테고리 이름. 예: `편의점`, `커피`. 없는 카테고리면 새로 만든다.
+    /// 카테고리 이름. 예: `편의점`, `카페`. 없는 카테고리면 새로 만든다.
     pub category: String,
     /// 고정 금액 월 한도(원, 1 이상). 보내지 않으면 그 카테고리의 한도를 없앤다 — 알림에 "한도 없음"으로 표시된다. 예산은 고정 금액으로만 정한다.
     pub monthly_limit: Option<i64>,

@@ -1062,7 +1062,7 @@ async fn spend_tools_record_dedupe_backdate_list_summary_and_delete() {
         .await;
     assert!(!is_error, "{text}");
     let old: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(old["category"], "커피");
+    assert_eq!(old["category"], "카페");
     assert_eq!(old["month_total"], 6500);
     let stored: String = query_scalar("SELECT spent_at FROM spend_log WHERE merchant = '스타벅스'")
         .fetch_one(&h.pool)
@@ -1075,7 +1075,7 @@ async fn spend_tools_record_dedupe_backdate_list_summary_and_delete() {
     let summary: Value = serde_json::from_str(&text).unwrap();
     let cats = summary["categories"].as_array().unwrap();
     assert_eq!(cats.iter().find(|c| c["category"] == "편의점").unwrap()["month_total"], 10_000);
-    assert_eq!(cats.iter().find(|c| c["category"] == "커피").unwrap()["month_total"], 0);
+    assert_eq!(cats.iter().find(|c| c["category"] == "카페").unwrap()["month_total"], 0);
 
     // 조회: 최신순, 한국 시간.
     let (_, text) = h.call(&access, "list_spend", json!({ "query": "스타" })).await;
@@ -1263,7 +1263,7 @@ async fn record_spends_batches_a_screenshot_of_notifications() {
     assert_eq!(out["failed"], 1);
     let results = out["results"].as_array().unwrap();
     assert_eq!(results[0]["category"], "편의점");
-    assert_eq!(results[1]["category"], "커피");
+    assert_eq!(results[1]["category"], "카페");
     assert_eq!(results[2]["recorded"], false);
     assert_eq!(results[2]["existing"]["merchant"], "우지커피");
     assert!(results[3]["error"].as_str().unwrap().contains("amount"));
@@ -1334,23 +1334,23 @@ async fn set_spend_limit_sets_a_fixed_amount_or_clears_it() {
     let h = harness().await;
     let (access, _) = h.login().await;
 
-    let (is_error, text) = h.call(&access, "set_spend_limit", json!({ "category": "커피", "monthly_limit": 30000 })).await;
+    let (is_error, text) = h.call(&access, "set_spend_limit", json!({ "category": "카페", "monthly_limit": 30000 })).await;
     assert!(!is_error, "{text}");
-    let (amount,): (i64,) = sqlx::query_as("SELECT monthly_limit FROM spend_limit WHERE category = '커피'").fetch_one(&h.pool).await.unwrap();
+    let (amount,): (i64,) = sqlx::query_as("SELECT monthly_limit FROM spend_limit WHERE category = '카페'").fetch_one(&h.pool).await.unwrap();
     assert_eq!(amount, 30_000);
 
     // 금액이 범위를 벗어나면 거절하고 값은 그대로.
-    for args in [json!({ "category": "커피", "monthly_limit": 0 }), json!({ "category": "커피", "monthly_limit": -5 })] {
+    for args in [json!({ "category": "카페", "monthly_limit": 0 }), json!({ "category": "카페", "monthly_limit": -5 })] {
         let (is_error, _) = h.call(&access, "set_spend_limit", args).await;
         assert!(is_error);
     }
-    let (amount,): (i64,) = sqlx::query_as("SELECT monthly_limit FROM spend_limit WHERE category = '커피'").fetch_one(&h.pool).await.unwrap();
+    let (amount,): (i64,) = sqlx::query_as("SELECT monthly_limit FROM spend_limit WHERE category = '카페'").fetch_one(&h.pool).await.unwrap();
     assert_eq!(amount, 30_000, "거부된 요청은 값을 바꾸지 않는다");
 
     // 금액을 생략하면 한도를 없앤다.
-    let (is_error, _) = h.call(&access, "set_spend_limit", json!({ "category": "커피" })).await;
+    let (is_error, _) = h.call(&access, "set_spend_limit", json!({ "category": "카페" })).await;
     assert!(!is_error);
-    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spend_limit WHERE category = '커피'").fetch_one(&h.pool).await.unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM spend_limit WHERE category = '카페'").fetch_one(&h.pool).await.unwrap();
     assert_eq!(n, 0);
 }
 

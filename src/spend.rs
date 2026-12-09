@@ -22,7 +22,7 @@ const MERCHANT_MAX_CHARS: usize = 20;
 /// 임시 월 한도(원). 사용자가 조정한다.
 const SEED_LIMITS: [(&str, i64); 6] = [
     ("편의점", 100_000),
-    ("커피", 60_000),
+    ("카페", 60_000),
     ("배달", 80_000),
     ("택시", 30_000),
     ("쇼핑", 100_000),
@@ -38,13 +38,13 @@ const SEED_RULES: [(&str, &str); 28] = [
     ("이마트24", "편의점"),
     ("미니스톱", "편의점"),
     ("다이소", "편의점"),
-    ("커피", "커피"),
-    ("카페", "커피"),
-    ("스타벅스", "커피"),
-    ("매머드", "커피"),
-    ("메가", "커피"),
-    ("컴포즈", "커피"),
-    ("투썸", "커피"),
+    ("커피", "카페"),
+    ("카페", "카페"),
+    ("스타벅스", "카페"),
+    ("매머드", "카페"),
+    ("메가", "카페"),
+    ("컴포즈", "카페"),
+    ("투썸", "카페"),
     ("우아한", "배달"),
     ("배달", "배달"),
     ("쿠팡이츠", "배달"),
@@ -56,7 +56,7 @@ const SEED_RULES: [(&str, &str); 28] = [
     ("이랜드", "쇼핑"),
     ("올리브영", "쇼핑"),
     // 단축어가 가맹점명을 영문으로 주는 경우의 보강.
-    ("STARBUCKS", "커피"),
+    ("STARBUCKS", "카페"),
     ("BAEMIN", "배달"),
     ("COUPANG", "쇼핑"),
     ("KAKAO T", "택시"),
@@ -70,13 +70,13 @@ const SEED_V2_RULES: &[(&str, &str)] = &[
     // 편의점: CU의 한글 표기가 빠져 있었다.
     ("씨유", "편의점"),
     ("지에스25", "편의점"),
-    // 커피
-    ("다방", "커피"),
-    ("이디야", "커피"),
-    ("빽다방", "커피"),
-    ("할리스", "커피"),
-    ("폴바셋", "커피"),
-    ("블루보틀", "커피"),
+    // 카페
+    ("다방", "카페"),
+    ("이디야", "카페"),
+    ("빽다방", "카페"),
+    ("할리스", "카페"),
+    ("폴바셋", "카페"),
+    ("블루보틀", "카페"),
     // 배달
     ("배달의민족", "배달"),
     ("배민", "배달"),
@@ -168,7 +168,22 @@ const SEED_V2_LIMITS: &[(&str, i64)] = &[
     ("간편결제", 150_000),
 ];
 
-const SEED_VERSION: i64 = 2;
+/// 시드 v3(2026-12-09): 실제 결제에서 `기타`로 떨어지던 가맹점. 상가정보 공공데이터와 이름을 대조해 업종을 확인했다.
+const SEED_V3_RULES: &[(&str, &str)] = &[
+    ("코리아세븐", "편의점"), // 세븐일레븐 운영사
+    ("무인양품", "쇼핑"),
+    ("알라딘", "쇼핑"), // 서점
+    ("후와후와", "외식"),
+    ("KFC", "외식"),
+    ("풀무원푸드앤컬처", "외식"),
+    ("네이버파이낸셜", "간편결제"),
+    ("우드스톤", "카페"),
+    ("놀숲", "카페"),
+    ("홍샘", "카페"), // 빵·도넛
+    ("에프엠제이", "쇼핑"), // 온라인 패션 브랜드
+];
+
+const SEED_VERSION: i64 = 3;
 
 pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
     use poem::error::InternalServerError;
@@ -243,6 +258,17 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
             .map_err(InternalServerError)?;
     }
 
+    // 카테고리 이름 `커피` → `카페`(사용자 결정 2026-12). 결제·규칙·기준 데이터·한도를 함께 옮긴다. 여러 번 실행해도 안전하다.
+    for sql in [
+        "UPDATE spend_log SET category = '카페' WHERE category = '커피'",
+        "UPDATE spend_rule SET category = '카페' WHERE category = '커피'",
+        "UPDATE spend_baseline SET category = '카페' WHERE category = '커피'",
+        "DELETE FROM spend_limit WHERE category = '커피' AND EXISTS (SELECT 1 FROM spend_limit WHERE category = '카페')",
+        "UPDATE spend_limit SET category = '카페' WHERE category = '커피'",
+    ] {
+        query(sql).execute(pool).await.map_err(InternalServerError)?;
+    }
+
     let limits: i64 = query_scalar("SELECT COUNT(*) FROM spend_limit")
         .fetch_one(pool)
         .await
@@ -277,19 +303,30 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
         .fetch_optional(pool)
         .await
         .map_err(InternalServerError)?;
-    if version.and_then(|v| v.parse::<i64>().ok()).unwrap_or(1) < SEED_VERSION {
-        for (keyword, category) in SEED_V2_RULES {
+    let current = version.and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+    if current < SEED_VERSION {
+        if current < 2 {
+            for (keyword, category) in SEED_V2_RULES {
+                query("INSERT OR IGNORE INTO spend_rule (keyword, category) VALUES (?, ?)")
+                    .bind(keyword)
+                    .bind(category)
+                    .execute(pool)
+                    .await
+                    .map_err(InternalServerError)?;
+            }
+            for (category, limit) in SEED_V2_LIMITS {
+                query("INSERT OR IGNORE INTO spend_limit (category, monthly_limit) VALUES (?, ?)")
+                    .bind(category)
+                    .bind(limit)
+                    .execute(pool)
+                    .await
+                    .map_err(InternalServerError)?;
+            }
+        }
+        for (keyword, category) in SEED_V3_RULES {
             query("INSERT OR IGNORE INTO spend_rule (keyword, category) VALUES (?, ?)")
                 .bind(keyword)
                 .bind(category)
-                .execute(pool)
-                .await
-                .map_err(InternalServerError)?;
-        }
-        for (category, limit) in SEED_V2_LIMITS {
-            query("INSERT OR IGNORE INTO spend_limit (category, monthly_limit) VALUES (?, ?)")
-                .bind(category)
-                .bind(limit)
                 .execute(pool)
                 .await
                 .map_err(InternalServerError)?;
@@ -1600,6 +1637,7 @@ mod tests {
         SEED_RULES
             .iter()
             .chain(SEED_V2_RULES.iter())
+            .chain(SEED_V3_RULES.iter())
             .map(|(k, c)| (k.to_string(), c.to_string()))
             .collect()
     }
@@ -1620,7 +1658,7 @@ mod tests {
     fn classifies_case_insensitively_and_falls_back() {
         let r = rules();
         assert_eq!(classify("gs25 강남점", &r), "편의점");
-        assert_eq!(classify("스타벅스 역삼", &r), "커피");
+        assert_eq!(classify("스타벅스 역삼", &r), "카페");
         assert_eq!(classify("카카오T 일반택시", &r), "택시");
         assert_eq!(classify("알수없는상점", &r), DEFAULT_CATEGORY);
     }
@@ -1662,7 +1700,7 @@ mod tests {
     #[test]
     fn cancel_message_is_marked_and_skips_limit_warnings() {
         let input = AlertInput {
-            category: "커피",
+            category: "카페",
             amount: -3_000,
             merchant: "매머드익스프레스",
             month_total: 90_000,
@@ -1671,7 +1709,7 @@ mod tests {
             balance: None,
         };
         let msg = build_message(&input);
-        assert!(msg.starts_with("↩️ 취소 커피 -3,000원 (매머드익스프레스)"), "{msg}");
+        assert!(msg.starts_with("↩️ 취소 카페 -3,000원 (매머드익스프레스)"), "{msg}");
         assert!(!msg.contains("한도 임박"));
     }
 
@@ -1918,7 +1956,7 @@ mod tests {
             ("무신사머니", "간편결제"),
             ("무신사 스탠다드", "쇼핑"),
             ("토스페이먼츠 - 구글페이먼트코리아 유한회", "구독"),
-            ("ㅋㅋ다방", "커피"),
+            ("ㅋㅋ다방", "카페"),
             ("이마트24 구로점", "편의점"),
             ("롯데마트맥스영등포점", "쇼핑"),
             ("쿠팡이츠", "배달"),
