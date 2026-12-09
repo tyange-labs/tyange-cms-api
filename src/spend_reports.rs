@@ -181,16 +181,35 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
     let (from, to) = utc_range(start, end).unwrap_or_default();
     let days = (end - start).num_days() + 1;
 
-    let totals = category_totals(pool, &from, &to).await?;
-    let total: i64 = totals.iter().map(|(_, t, _)| *t).sum();
-    let count: i64 = totals.iter().map(|(_, _, n)| *n).sum();
+    // 서버 결제 기록 + 기준 데이터(예전 카드 명세서를 일할로 환산한 근사치). 결제 기록이 시작되기 전 구간만 기준 데이터로 채운다.
+    let recorded = category_totals(pool, &from, &to).await?;
+    let live = live_from(pool).await?;
+    let baseline = baseline_totals(pool, start, end, live).await?;
+    let recorded_days = live.map_or(0, |lf| if end >= lf { (end - start.max(lf)).num_days() + 1 } else { 0 }).max(0);
+    let baseline_covered_days = baseline_days(pool, start, end, live).await?;
+    let mut merged: std::collections::BTreeMap<String, (i64, i64, i64)> = std::collections::BTreeMap::new(); // (기록, 근사, 기록 건수)
+    for (c, t, n) in &recorded {
+        let e = merged.entry(c.clone()).or_insert((0, 0, 0));
+        e.0 += t;
+        e.2 += n;
+    }
+    for (c, t) in &baseline {
+        merged.entry(c.clone()).or_insert((0, 0, 0)).1 += t;
+    }
+    let mut totals: Vec<(String, i64, i64, i64)> = merged.into_iter().map(|(c, (r, b, n))| (c, r, b, n)).collect();
+    totals.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)));
+    let recorded_total: i64 = totals.iter().map(|(_, r, _, _)| *r).sum();
+    let baseline_total: i64 = totals.iter().map(|(_, _, b, _)| *b).sum();
+    let total = recorded_total + baseline_total;
+    let count: i64 = totals.iter().map(|(_, _, _, n)| *n).sum();
     let limits: std::collections::BTreeMap<String, i64> = spend::all_limits(pool).await?.into_iter().collect();
     let categories: Vec<Value> = totals
         .iter()
-        .map(|(c, t, n)| {
+        .map(|(c, r, b, n)| {
+            let t = r + b;
             let limit = limits.get(c).copied();
             json!({
-                "category": c, "total": t, "count": n,
+                "category": c, "total": t, "recorded": r, "baseline_estimate": b, "recorded_count": n,
                 "share_percent": if total > 0 { t * 100 / total } else { 0 },
                 "monthly_limit": limit,
                 "limit_used_percent": limit.filter(|l| *l > 0).map(|l| t * 100 / l),
@@ -239,7 +258,8 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
 
     Ok(json!({
         "cycle": { "start": start.to_string(), "end": end.to_string(), "days": days },
-        "totals": { "spent": total, "payments": count, "spend_days": spend_days, "daily_average": if days > 0 { total / days } else { 0 }, "refunded": { "amount": refunds.0, "count": refunds.1 } },
+        "totals": { "spent": total, "recorded": recorded_total, "baseline_estimate": baseline_total, "payments": count, "spend_days": spend_days, "daily_average": if days > 0 { total / days } else { 0 }, "refunded": { "amount": refunds.0, "count": refunds.1 } },
+        "coverage": { "cycle_days": days, "recorded_days": recorded_days, "baseline_days": baseline_covered_days, "uncovered_days": (days - recorded_days - baseline_covered_days).max(0) },
         "categories": categories,
         "daily": daily.iter().map(|(day, t, n)| json!({ "date": day, "total": t, "count": n })).collect::<Vec<_>>(),
         "weekday": weekday.iter().map(|(w, t, n)| json!({ "weekday": names[w.parse::<usize>().unwrap_or(0) % 7], "total": t, "count": n })).collect::<Vec<_>>(),
@@ -250,7 +270,7 @@ pub async fn cycle_analysis(pool: &SqlitePool, start: NaiveDate, end: NaiveDate,
             "window": { "start": rec.window_start.to_string(), "end": rec.window_end.to_string(), "covered_days": rec.covered_days },
             "items": rec.items.iter().map(|r| json!({ "category": r.category, "average_monthly": r.average_monthly, "suggested": r.suggested, "current_limit": r.current_limit })).collect::<Vec<_>>(),
         },
-        "notes": "결제 기록은 서버에 있는 것만이다. previous_cycles 는 결제 기록과 기준 데이터(예전 카드 명세서의 카테고리별 합계, 기간 안에서 고르게 쓴 것으로 환산)를 합친 값이고 covered_days 가 그 주기 중 데이터가 덮는 날수다. 예산(monthly_limit)은 월 단위이고 한 주기는 한 달쯤이다.",
+        "notes": "totals.spent 는 서버 결제 기록(recorded)과, 결제 기록이 없던 구간을 채운 기준 데이터(baseline_estimate, 예전 카드 명세서를 기간 안에서 고르게 쓴 것으로 일할 환산한 근사치)의 합이다. 건별 정보(daily·weekday·largest_payments·repeat_merchants)는 결제 기록 구간만 담긴다. coverage 의 uncovered_days 는 어느 쪽도 데이터가 없는 날수다. previous_cycles 는 결제 기록과 기준 데이터(예전 카드 명세서의 카테고리별 합계, 기간 안에서 고르게 쓴 것으로 환산)를 합친 값이고 covered_days 가 그 주기 중 데이터가 덮는 날수다. 예산(monthly_limit)은 월 단위이고 한 주기는 한 달쯤이다.",
     }))
 }
 
