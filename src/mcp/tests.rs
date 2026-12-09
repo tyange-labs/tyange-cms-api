@@ -1405,13 +1405,28 @@ async fn analysis_data_and_report_tools_round_trip() {
     assert!(!is_error, "{text}");
     let data: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(data["totals"]["spent"], 14_000);
+    assert_eq!(data["totals"]["recorded"], 14_000);
+    assert_eq!(data["totals"]["baseline_estimate"], 0);
+    assert_eq!(data["coverage"]["recorded_days"], 28, "첫 결제 기록(11/12)부터 12/9까지");
     assert_eq!(data["totals"]["payments"], 3);
     assert_eq!(data["cycle"]["days"], 30);
     let cats = data["categories"].as_array().unwrap();
     assert_eq!(cats[0]["category"], "편의점");
     assert_eq!(cats[0]["total"], 8_000);
     assert_eq!(data["largest_payments"][0]["amount"], 6_000);
+    let unc = data["uncategorized_merchants"].as_array().unwrap();
+    assert!(unc.iter().all(|m| m.get("amount").is_none()), "분류 제안용 목록에는 금액이 없다");
     assert_eq!(data["previous_cycles"].as_array().unwrap().len(), 2);
+
+    // 결제 기록이 시작되기 전 구간은 기준 데이터가 채운다(일할 환산).
+    sqlx::query("INSERT INTO spend_baseline (period_start, period_end, category, amount, n, source) VALUES ('2026-10-24', '2026-11-24', '의료', 32000, 3, '시험')").execute(&h.pool).await.unwrap();
+    let (_, text) = h.call(&access, "get_cycle_analysis_data", json!({ "cycle_start": "2026-11-10", "cycle_end": "2026-12-09" })).await;
+    let data: Value = serde_json::from_str(&text).unwrap();
+    // 기준 데이터는 결제 기록 첫날(11/12) 전인 10/24~11/11(19일)만 인정하고 그 기간(32일) 중 11/10~11/11(2일)만 이 주기와 겹친다: 32,000 × 2/19 ≈ 3,368
+    let est = data["totals"]["baseline_estimate"].as_i64().unwrap();
+    assert!((3_300..=3_450).contains(&est), "baseline_estimate = {est}");
+    assert_eq!(data["totals"]["spent"], 14_000 + est);
+    assert_eq!(data["coverage"]["baseline_days"], 2);
 
     // 날짜를 하나만 주면 거절
     let (is_error, _) = h.call(&access, "get_cycle_analysis_data", json!({ "cycle_start": "2026-11-10" })).await;
