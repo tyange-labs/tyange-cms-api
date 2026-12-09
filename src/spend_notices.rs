@@ -86,7 +86,8 @@ fn parse_ibk(text: &str) -> Option<Notice> {
 
 fn parse_withdrawal(text: &str) -> Option<Notice> {
     let first = text.lines().map(str::trim).find(|l| !l.is_empty())?;
-    if first != "출금" {
+    // 제목이 "출금"이거나 "출금 안내"처럼 출금으로 시작해야 한다("입금"·"입출금"은 아니다).
+    if !first.starts_with("출금") {
         return None;
     }
     let after_first = &text[text.find("출금")? + "출금".len()..];
@@ -286,6 +287,12 @@ mod tests {
         assert_eq!(parse("입금\n800원 홍길동 입출금(0000)\n12.09 15:30 잔액  2,004원"), None);
         assert_eq!(parse("그냥 문자"), None);
         assert_eq!(parse("출금"), None);
+        assert_eq!(parse("입출금\n800원 홍길동 입출금(0000)\n12.09 15:30 잔액  2,004원"), None);
+    }
+
+    #[test]
+    fn withdrawal_title_may_have_extra_words() {
+        assert!(matches!(parse("출금 안내\n800원 가은행대출관 CMS지급\n12.09 15:30 잔액  2,004원"), Some(Notice::Withdrawal { amount: 800, .. })));
     }
 
     #[test]

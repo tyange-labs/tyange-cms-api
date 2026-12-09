@@ -1432,3 +1432,16 @@ async fn shinhan_withdrawal_with_the_right_amount_but_the_wrong_destination_is_n
     let (_, got) = h.admin_get("/spend/checklist?from=2026-12-01&to=2026-12-31").await;
     assert!(got["data"]["items"].as_array().unwrap().iter().all(|i| i["confirmed"] == false));
 }
+
+#[tokio::test]
+async fn notice_endpoint_joins_a_separate_title_with_the_body() {
+    let h = notice_harness().await;
+    let key = h.create_key("spend").await;
+    // 본문만 보내면 "출금" 줄이 없어 읽을 수 없지만, 제목을 따로 보내면 읽는다(맞는 항목이 없어도 400이 아니다).
+    let body_only = json!({ "text": "23,000원 대출이자\n12.14 06:02 잔액  5,000원" });
+    let (status, _) = h.call("post", "/spend/notice", &key, Some(body_only.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, got) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "출금", "text": "23,000원 대출이자\n12.14 06:02 잔액  5,000원" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(got["data"]["kind"].as_str().unwrap().starts_with("withdrawal"));
+}

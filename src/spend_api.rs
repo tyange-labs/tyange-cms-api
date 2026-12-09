@@ -202,8 +202,10 @@ pub struct Checklist {
 
 #[derive(Debug, serde::Deserialize, Object)]
 pub struct NoticeRequest {
-    /// 은행 알림 원문(광주은행 알림톡, 기업은행 문자, 신한 앱 출금 알림)
+    /// 은행 알림 원문(광주은행 알림톡, 기업은행 문자, 신한 앱 출금 알림)의 본문
     pub text: String,
+    /// 알림 제목(신한 앱 출금 알림은 제목이 "출금"이고 본문이 금액 줄이다). 있으면 본문 앞에 한 줄로 붙여 읽는다.
+    pub title: Option<String>,
 }
 
 #[derive(Debug, Object)]
@@ -618,10 +620,15 @@ impl SpendApi {
     #[oai(path = "/spend/notice", method = "post")]
     async fn post_notice(&self, guard: AuthGuard, body: Json<NoticeRequest>) -> poem::Result<Json<ApiResponse<NoticeResult>>> {
         ensure_spend_writer(&guard.0)?;
-        if body.0.text.chars().count() > 4000 {
+        let title = body.0.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+        let full = match title {
+            Some(t) => format!("{t}\n{}", body.0.text),
+            None => body.0.text.clone(),
+        };
+        if full.chars().count() > 4000 {
             return Err(bad_request("text 는 4000자 이하여야 합니다."));
         }
-        let Some(out) = crate::spend_notices::apply(&self.state.db, self.telegram.as_ref(), &body.0.text, Utc::now()).await.map_err(db_error)? else {
+        let Some(out) = crate::spend_notices::apply(&self.state.db, self.telegram.as_ref(), &full, Utc::now()).await.map_err(db_error)? else {
             return Err(bad_request("읽을 수 없는 알림 형식입니다."));
         };
         Ok(Json(ApiResponse { status: true, data: Some(NoticeResult { kind: out.kind.to_string(), message: out.message, matched: out.matched }), message: None }))
