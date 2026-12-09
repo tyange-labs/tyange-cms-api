@@ -918,21 +918,37 @@ pub async fn plan_json(pool: &SqlitePool) -> sqlx::Result<Option<String>> {
     query_scalar("SELECT value FROM spend_meta WHERE key = ?").bind(PLAN_KEY).fetch_optional(pool).await
 }
 
-/// 종료일(`period_end`)이 한국 시간 오늘보다 앞이면 목표 잔액(`allowance_target`)을 0(끔)으로 되돌린다. 바꿨으면 true.
-/// 계획을 읽을 때마다, 그리고 주기 작업이 돌 때마다 부른다 — 대시보드를 열지 않아도 종료일 다음 날에는 꺼진다.
+/// 종료일(`period_end`)이 한국 시간 오늘보다 앞이면 ① 목표 잔액(`allowance_target`)을 0(끔)으로 되돌리고 ② 보는 기간을 오늘이 속한 월급 주기로 옮긴다. 바꿨으면 true.
+/// 기간 이동은 `balance_at`(잔액을 센 시각)이 있을 때만 한다 — 없으면 `kept`가 "기간 시작 때 가진 돈"이라 기간을 옮기면 뜻이 달라진다.
+/// 계획을 읽을 때마다, 그리고 주기 작업이 돌 때마다 부른다 — 대시보드를 열지 않아도 종료일 다음 날에는 꺼지고 새 기간으로 넘어간다.
 pub async fn expire_target(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<bool> {
     let Some(json) = plan_json(pool).await? else { return Ok(false) };
     let today = now.with_timezone(&kst()).date_naive();
     let Ok(mut plan) = serde_json::from_str::<serde_json::Value>(&json) else { return Ok(false) };
     let ended = plan.get("period_end").and_then(|v| v.as_str()).and_then(ymd).is_some_and(|end| end < today);
-    let on = plan.get("allowance_target").and_then(|v| v.as_i64()).unwrap_or(0) > 0;
-    if !(ended && on) {
+    if !ended {
         return Ok(false);
     }
-    plan["allowance_target"] = serde_json::json!(0);
-    set_plan_json(pool, &plan.to_string()).await?;
-    audit(pool, "시스템", "목표 잔액 끔", "기간 종료일이 지나 목표 잔액을 껐어요").await;
-    Ok(true)
+    let mut changed = false;
+    if plan.get("allowance_target").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+        plan["allowance_target"] = serde_json::json!(0);
+        changed = true;
+        audit(pool, "시스템", "목표 잔액 끔", "기간 종료일이 지나 목표 잔액을 껐어요").await;
+    }
+    let has_balance_at = plan.get("balance_at").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+    if has_balance_at && plan.get("period_start").and_then(|v| v.as_str()).is_some() {
+        let start_day = plan.get("cycle_start_day").and_then(|v| v.as_i64()).unwrap_or(10);
+        let (start, next) = cycle_of(today, start_day);
+        let end = next - chrono::Duration::days(1);
+        plan["period_start"] = serde_json::json!(start.to_string());
+        plan["period_end"] = serde_json::json!(end.to_string());
+        changed = true;
+        audit(pool, "시스템", "기간 자동 이동", &format!("{start} ~ {end}")).await;
+    }
+    if changed {
+        set_plan_json(pool, &plan.to_string()).await?;
+    }
+    Ok(changed)
 }
 
 pub async fn set_plan_json(pool: &SqlitePool, json: &str) -> sqlx::Result<()> {
