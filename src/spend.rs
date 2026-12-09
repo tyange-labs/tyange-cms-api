@@ -826,7 +826,7 @@ pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec
     let total_of = |category: &str| totals.iter().find(|(c, _)| c == category).map_or(0, |(_, t)| *t);
 
     let mut rows: Vec<CategoryRow> = Vec::new();
-    for (category, amount) in &limits {
+    for (category, amount) in limits.iter().filter(|(c, _)| c != RESERVE_CATEGORY) {
         let total = total_of(category);
         rows.push(CategoryRow {
             category: category.clone(),
