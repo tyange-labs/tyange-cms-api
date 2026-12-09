@@ -1563,6 +1563,15 @@ pub async fn key_name(pool: &SqlitePool, api_key_id: Option<i64>) -> Option<Stri
     query_scalar("SELECT name FROM api_keys WHERE api_key_id = ?").bind(id).fetch_optional(pool).await.ok().flatten()
 }
 
+/// 체크리스트 방식. 기본은 **한 사람이 체크만 하는 단순 방식**이고, `spend_meta`의 `checklist_mode`가 `dual`이면 예전의 승인자 전원 승인 방식이다(잠시 덮어 둔 것).
+pub async fn checklist_dual(pool: &SqlitePool) -> sqlx::Result<bool> {
+    let mode: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'checklist_mode'").fetch_optional(pool).await?;
+    Ok(mode.as_deref() == Some("dual"))
+}
+
+/// 단순 방식에서 체크 한 줄을 가리키는 고정 이름(누가 체크하든 같은 줄을 쓴다).
+pub const SINGLE_CHECK_ACTOR: &str = "체크";
+
 pub async fn approvers(pool: &SqlitePool) -> sqlx::Result<Vec<Approver>> {
     let json: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = 'approvers'").fetch_optional(pool).await?;
     Ok(json.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default())
