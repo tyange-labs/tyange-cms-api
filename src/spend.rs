@@ -212,14 +212,14 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
         query(ddl).execute(pool).await.map_err(InternalServerError)?;
     }
 
-    // 퍼센트 예산 열(예전 DB에는 없다).
+    // 예산은 고정 금액으로만 둔다. 예전에 있던 퍼센트 예산(열 `limit_percent`가 남아 있는 DB)은 한도 없음으로 되돌린다.
     let has_percent: i64 =
         query_scalar("SELECT COUNT(*) FROM pragma_table_info('spend_limit') WHERE name = 'limit_percent'")
             .fetch_one(pool)
             .await
             .map_err(InternalServerError)?;
-    if has_percent == 0 {
-        query("ALTER TABLE spend_limit ADD COLUMN limit_percent INTEGER")
+    if has_percent > 0 {
+        query("DELETE FROM spend_limit WHERE limit_percent IS NOT NULL")
             .execute(pool)
             .await
             .map_err(InternalServerError)?;
@@ -391,7 +391,6 @@ pub struct AlertInput<'a> {
     pub month_limit: Option<i64>,
     pub week_total: i64,
     /// 퍼센트 예산이면 true: `month_total`은 계획의 보는 기간 합계이고 문구가 "이번 기간"이 된다.
-    pub period_budget: bool,
     /// 돈 계획이 있으면 지금 남은 돈·안전하게 쓸 수 있는 돈. 없으면 `None`(그 줄을 뺀다).
     pub balance: Option<Balance>,
 }
@@ -408,7 +407,7 @@ pub fn build_message(input: &AlertInput) -> String {
             Level::Normal => "",
         }
     };
-    let span = if input.period_budget { "이번 기간" } else { "이번 달" };
+    let span = "이번 달";
     let month_line = match input.month_limit {
         Some(limit) => format!(
             "{span} {}원 / {}원 ({}%)",
@@ -526,58 +525,12 @@ pub async fn week_total(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<i
         .await
 }
 
-/// 고정 금액 한도(원). 퍼센트 예산인 카테고리는 `None`(→ `limit_spec`).
+/// 카테고리의 고정 금액 월 한도(원). 한도가 없으면 `None`. 예산은 고정 금액으로만 정한다.
 pub async fn month_limit(pool: &SqlitePool, category: &str) -> sqlx::Result<Option<i64>> {
-    query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = ? AND limit_percent IS NULL")
+    query_scalar("SELECT monthly_limit FROM spend_limit WHERE category = ?")
         .bind(category)
         .fetch_optional(pool)
         .await
-}
-
-/// 카테고리 예산의 종류: 고정 금액(원) 또는 소비 가능 총액의 퍼센트.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LimitSpec {
-    Amount(i64),
-    Percent(i64),
-}
-
-pub async fn limit_spec(pool: &SqlitePool, category: &str) -> sqlx::Result<Option<LimitSpec>> {
-    let row: Option<(i64, Option<i64>)> = query_as("SELECT monthly_limit, limit_percent FROM spend_limit WHERE category = ?")
-        .bind(category)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.map(|(amount, pct)| pct.map_or(LimitSpec::Amount(amount), LimitSpec::Percent)))
-}
-
-/// 퍼센트 예산을 금액으로 바꾸는 데 필요한 값: 이번 기간의 소비 가능 총액과 그 기간(저장 형식 UTC).
-/// 총액 = 기간 안에 이미 쓴 돈 + 안전하게 쓸 수 있는 돈(0 미만이면 0). 쓰면 앞의 값이 늘고 뒤의 값이 같은 만큼 줄어서 거의 변하지 않는다.
-pub struct BudgetContext {
-    pub base: i64,
-    pub from: String,
-    pub to: String,
-}
-
-pub async fn budget_context(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<BudgetContext>> {
-    let Some(view) = plan_view(pool, now).await? else { return Ok(None) };
-    let from = utc_text(kst_midnight_utc(view.start));
-    let to = utc_text(kst_midnight_utc(view.end));
-    let spent = total_between(pool, &from, &to).await?;
-    Ok(Some(BudgetContext { base: (spent + view.balance.safe).max(0), from, to }))
-}
-
-/// 카테고리의 `[from, to)` 합계.
-pub async fn category_total_between(pool: &SqlitePool, category: &str, from: &str, to: &str) -> sqlx::Result<i64> {
-    query_scalar("SELECT COALESCE(SUM(amount), 0) FROM spend_log WHERE category = ? AND spent_at >= ? AND spent_at < ?")
-        .bind(category)
-        .bind(from)
-        .bind(to)
-        .fetch_one(pool)
-        .await
-}
-
-/// 퍼센트 예산의 한도 금액.
-pub fn percent_limit(base: i64, percent: i64) -> i64 {
-    base.saturating_mul(percent) / 100
 }
 
 // ───────────────────────── 기록(HTTP·MCP 공용) ─────────────────────────
@@ -688,22 +641,9 @@ pub async fn record(
     let spend_id =
         insert_spend(pool, new.spent_at, new.merchant, new.amount, new.card, &category).await?;
 
-    let mut month_total = month_total(pool, new.spent_at, &category).await?;
+    let month_total = month_total(pool, new.spent_at, &category).await?;
     let week_total = week_total(pool, new.spent_at).await?;
-    let mut period_budget = false;
-    let month_limit = match limit_spec(pool, &category).await? {
-        None => None,
-        Some(LimitSpec::Amount(limit)) => Some(limit),
-        Some(LimitSpec::Percent(pct)) => match budget_context(pool, Utc::now()).await? {
-            Some(ctx) => {
-                // 퍼센트 예산은 계획의 보는 기간 기준으로 비교한다.
-                month_total = category_total_between(pool, &category, &ctx.from, &ctx.to).await?;
-                period_budget = true;
-                Some(percent_limit(ctx.base, pct))
-            }
-            None => None, // 돈 계획이 없으면 기준 금액을 모른다 → 한도 없음처럼 둔다
-        },
-    };
+    let month_limit = month_limit(pool, &category).await?;
     let balance = balance_snapshot(pool, Utc::now()).await.unwrap_or(None);
     let message = build_message(&AlertInput {
         category: &category,
@@ -712,7 +652,6 @@ pub async fn record(
         month_total,
         month_limit,
         week_total,
-        period_budget,
         balance,
     });
     let level = month_limit.map_or(Level::Normal, |l| level(month_total, l));
@@ -789,14 +728,11 @@ pub struct CategoryRow {
     pub category: String,
     pub month_total: i64,
     pub month_limit: Option<i64>,
-    /// 퍼센트 예산이면 그 퍼센트(소비 가능 총액 대비)
-    pub budget_percent: Option<i64>,
     pub percent: Option<i64>,
     pub level: Level,
 }
 
 /// `now`가 속한 달의 카테고리별 누적(한도 있는 카테고리 먼저, 한도 없이 쓴 카테고리는 뒤에)과 이번 주 합계.
-/// 퍼센트 예산인 카테고리는 계획의 보는 기간 기준으로 누적·한도를 계산한다(`budget_percent`가 채워진다).
 pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec<CategoryRow>, i64)> {
     let (from, to) = month_bounds(now);
     let limits = all_limits(pool).await?;
@@ -808,55 +744,21 @@ pub async fn summary(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<(Vec
     .fetch_all(pool)
     .await?;
     let total_of = |category: &str| totals.iter().find(|(c, _)| c == category).map_or(0, |(_, t)| *t);
-    let ctx = if limits.iter().any(|(_, _, pct)| pct.is_some()) { budget_context(pool, now).await? } else { None };
 
     let mut rows: Vec<CategoryRow> = Vec::new();
-    for (category, amount, pct) in &limits {
-        let row = match (pct, &ctx) {
-            (Some(pct), Some(ctx)) => {
-                let used = category_total_between(pool, category, &ctx.from, &ctx.to).await?;
-                let limit = percent_limit(ctx.base, *pct);
-                CategoryRow {
-                    category: category.clone(),
-                    month_total: used,
-                    month_limit: Some(limit),
-                    budget_percent: Some(*pct),
-                    percent: Some(percent(used, limit)),
-                    level: level(used, limit),
-                }
-            }
-            (Some(pct), None) => CategoryRow {
-                category: category.clone(),
-                month_total: total_of(category),
-                month_limit: None, // 돈 계획이 없어 기준 금액을 모른다
-                budget_percent: Some(*pct),
-                percent: None,
-                level: Level::Normal,
-            },
-            (None, _) => {
-                let total = total_of(category);
-                CategoryRow {
-                    category: category.clone(),
-                    month_total: total,
-                    month_limit: Some(*amount),
-                    budget_percent: None,
-                    percent: Some(percent(total, *amount)),
-                    level: level(total, *amount),
-                }
-            }
-        };
-        rows.push(row);
+    for (category, amount) in &limits {
+        let total = total_of(category);
+        rows.push(CategoryRow {
+            category: category.clone(),
+            month_total: total,
+            month_limit: Some(*amount),
+            percent: Some(percent(total, *amount)),
+            level: level(total, *amount),
+        });
     }
     for (category, total) in &totals {
-        if !limits.iter().any(|(c, _, _)| c == category) {
-            rows.push(CategoryRow {
-                category: category.clone(),
-                month_total: *total,
-                month_limit: None,
-                budget_percent: None,
-                percent: None,
-                level: Level::Normal,
-            });
+        if !limits.iter().any(|(c, _)| c == category) {
+            rows.push(CategoryRow { category: category.clone(), month_total: *total, month_limit: None, percent: None, level: Level::Normal });
         }
     }
     Ok((rows, week_total(pool, now).await?))
@@ -891,8 +793,8 @@ pub async fn list_range(pool: &SqlitePool, from_utc: &str, to_utc: &str, limit: 
 }
 
 /// 카테고리 월 한도 전부(등록 순서).
-pub async fn all_limits(pool: &SqlitePool) -> sqlx::Result<Vec<(String, i64, Option<i64>)>> {
-    query_as("SELECT category, monthly_limit, limit_percent FROM spend_limit ORDER BY rowid").fetch_all(pool).await
+pub async fn all_limits(pool: &SqlitePool) -> sqlx::Result<Vec<(String, i64)>> {
+    query_as("SELECT category, monthly_limit FROM spend_limit ORDER BY rowid").fetch_all(pool).await
 }
 
 const PLAN_KEY: &str = "plan";
@@ -934,37 +836,21 @@ pub const CATEGORY_MAX_CHARS: usize = 20;
 pub const KEYWORD_MAX_CHARS: usize = 30;
 pub const MAX_MONTHLY_LIMIT: i64 = 100_000_000;
 
-/// 카테고리 예산을 정한다: `percent`(소비 가능 총액의 %)가 있으면 퍼센트, 아니면 `monthly_limit`(고정 금액),
-/// 둘 다 없으면 없앤다(→ "한도 없음"). 이전 고정 금액 한도를 돌려준다.
-pub async fn set_limit(
-    pool: &SqlitePool,
-    category: &str,
-    monthly_limit: Option<i64>,
-    percent: Option<i64>,
-) -> sqlx::Result<Option<i64>> {
+/// 카테고리 예산(고정 금액)을 정한다. `monthly_limit`가 없으면 한도를 없앤다(→ "한도 없음"). 이전 한도를 돌려준다.
+pub async fn set_limit(pool: &SqlitePool, category: &str, monthly_limit: Option<i64>) -> sqlx::Result<Option<i64>> {
     let before = month_limit(pool, category).await?;
-    match (percent, monthly_limit) {
-        (Some(pct), _) => {
+    match monthly_limit {
+        Some(limit) => {
             query(
-                "INSERT INTO spend_limit (category, monthly_limit, limit_percent) VALUES (?, 0, ?)
-                 ON CONFLICT(category) DO UPDATE SET monthly_limit = 0, limit_percent = excluded.limit_percent",
-            )
-            .bind(category)
-            .bind(pct)
-            .execute(pool)
-            .await?;
-        }
-        (None, Some(limit)) => {
-            query(
-                "INSERT INTO spend_limit (category, monthly_limit, limit_percent) VALUES (?, ?, NULL)
-                 ON CONFLICT(category) DO UPDATE SET monthly_limit = excluded.monthly_limit, limit_percent = NULL",
+                "INSERT INTO spend_limit (category, monthly_limit) VALUES (?, ?)
+                 ON CONFLICT(category) DO UPDATE SET monthly_limit = excluded.monthly_limit",
             )
             .bind(category)
             .bind(limit)
             .execute(pool)
             .await?;
         }
-        (None, None) => {
+        None => {
             query("DELETE FROM spend_limit WHERE category = ?").bind(category).execute(pool).await?;
         }
     }
@@ -1761,7 +1647,6 @@ mod tests {
             month_total: 90_000,
             month_limit: Some(100_000),
             week_total: 10_000,
-            period_budget: false,
             balance: None,
         };
         let msg = build_message(&input);
@@ -1880,7 +1765,6 @@ mod tests {
             month_total: 82_000,
             month_limit: Some(100_000),
             week_total: 31_500,
-            period_budget: false,
             balance: None,
         };
         assert_eq!(
@@ -1894,7 +1778,7 @@ mod tests {
         );
         let over = AlertInput { month_total: 105_000, ..input };
         assert!(build_message(&over).starts_with("🚨 한도 초과! 편의점 5,000원"));
-        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1, period_budget: false, balance: None };
+        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1, balance: None };
         assert!(build_message(&calm).starts_with("편의점 5,000원 (GS25)"));
         let unlimited = AlertInput { month_limit: None, ..calm };
         assert!(build_message(&unlimited).contains("이번 달 10,000원 (한도 없음)"));
@@ -1909,7 +1793,6 @@ mod tests {
             month_total: 1_000,
             month_limit: Some(100_000),
             week_total: 1_000,
-            period_budget: false,
             balance: None,
         };
         assert!(build_message(&input).starts_with("기타 1,000원 (가나다라마바사아자차카타파하가나다라마바…)"));
