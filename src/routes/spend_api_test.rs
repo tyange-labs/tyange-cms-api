@@ -1410,3 +1410,12 @@ async fn notice_endpoint_is_for_spend_keys_and_rejects_unknown_text() {
     let (status, _) = h.call("post", "/spend/notice", &spend_key, Some(json!({ "text": "그냥 문자" }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn shinhan_withdrawal_matches_a_single_item_even_when_the_bank_debits_a_couple_of_days_early() {
+    let h = notice_harness().await;
+    // "다 이자"는 12/14(월)로 계획돼 있고 은행이 12/11(금)에 먼저 뺐다.
+    let text = "출금\n23,000원 대출이자\n12.11 06:02 잔액  5,000원";
+    let out = crate::spend_notices::apply(&h.pool, None, text, at("2026-12-11T07:00:00+09:00")).await.unwrap().unwrap();
+    assert_eq!((out.kind, out.matched), ("withdrawal_checked", vec!["다 이자".to_string()]));
+}

@@ -2,7 +2,7 @@
 //!
 //! - **대출 사전 안내**(광주은행 알림톡, 기업은행 문자): 대출 끝자리·출금일·원금·이자·합계를 `spend_notice`에 저장한다.
 //!   체크리스트의 해당 회차는 계획 금액 대신 안내 금액(실제 금액)을 쓰고, 계획과 다르면 텔레그램으로 알린다.
-//! - **신한 앱 출금 알림**: 출금 금액이 `pay_to`가 신한은행인 체크리스트 회차(같은 기간)의 합과 딱 맞으면 그 회차를 자동 체크한다.
+//! - **신한 앱 출금 알림**: 출금 금액이 `pay_to`가 신한은행인 체크리스트 회차(출금일 앞뒤 3일)의 합과 딱 맞으면 그 회차를 자동 체크한다.
 //!   맞는 조합이 없거나 둘 이상이면 아무것도 하지 않는다(잘못 체크하느니 안 하는 쪽).
 //! 알림 문구에 든 이름·계좌·대출번호는 저장하지 않는다(대출 끝자리만 쓴다).
 
@@ -194,14 +194,14 @@ pub async fn apply(pool: &SqlitePool, telegram: Option<&Telegram>, text: &str, n
         }
         Notice::Withdrawal { amount, month, day } => {
             let Some(date) = with_year(month, day, today) else { return Ok(Some(Outcome { kind: "ignored", message: "날짜를 읽을 수 없어요".into(), matched: vec![] })) };
-            let all = spend::checklist_occurrences(&json, date - Duration::days(4), date + Duration::days(1));
+            let all = spend::checklist_occurrences(&json, date - Duration::days(4), date + Duration::days(4));
             let keys: Vec<String> = all.iter().map(|o| o.key.clone()).collect();
             let approvals = spend::check_approvals(pool, &keys).await?;
             let notices = matched_amounts(pool, date - Duration::days(7), date + Duration::days(7)).await?;
             // 아직 체크 안 된 신한 입금 회차, 안내 금액이 있으면 그 금액.
             let open: Vec<(String, i64)> = all
                 .iter()
-                .filter(|o| o.actual <= date && o.pay_to.as_deref().is_some_and(|p| p.starts_with("신한")))
+                .filter(|o| (o.actual - date).num_days().abs() <= 3 && o.pay_to.as_deref().is_some_and(|p| p.starts_with("신한")))
                 .filter(|o| !approvals.get(&o.key).is_some_and(|g| g.iter().any(|(a, _)| a == spend::SINGLE_CHECK_ACTOR)))
                 .map(|o| (o.key.clone(), notices.iter().find(|n| n.0 == o.title && (n.1 - o.actual).num_days().abs() <= 3).map_or(o.amount, |n| n.2)))
                 .collect();
