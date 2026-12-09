@@ -203,6 +203,24 @@ pub async fn init_tables(pool: &SqlitePool) -> Result<()> {
             at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY (check_key, actor)
         )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_baseline (
+            baseline_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            period_start TEXT NOT NULL,
+            period_end TEXT NOT NULL,
+            category TEXT NOT NULL,
+            amount INTEGER NOT NULL,
+            n INTEGER NOT NULL DEFAULT 0,
+            source TEXT NOT NULL DEFAULT ''
+        )"#,
+        r#"CREATE TABLE IF NOT EXISTS spend_report (
+            report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cycle_start TEXT NOT NULL UNIQUE,
+            cycle_end TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"#,
         r#"CREATE TABLE IF NOT EXISTS spend_rule (
             rule_id INTEGER PRIMARY KEY AUTOINCREMENT,
             keyword TEXT NOT NULL UNIQUE,
@@ -975,7 +993,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 }
 
 /// 월급일 기준 주기(`[start, end)`). 일정에 기간이 없을 때만 쓴다.
-fn cycle_of(today: NaiveDate, start_day: i64) -> (NaiveDate, NaiveDate) {
+pub fn cycle_of(today: NaiveDate, start_day: i64) -> (NaiveDate, NaiveDate) {
     let d = start_day.clamp(1, 28) as u32;
     let (y, m) = if today.day() >= d {
         (today.year(), today.month())
@@ -1498,7 +1516,7 @@ pub async fn set_approval(pool: &SqlitePool, check_key: &str, actor: &str, appro
 // 부여 상태는 `spend_meta`의 `partner_permissions`(JSON {"권한": true/false})에 둔다. 없는 권한은 기본값 — 처음엔 체크리스트 보기·승인만.
 
 /// (권한, 이름, 기본 부여). 권한 문자열은 화면·MCP·API가 함께 쓰는 고정 값이다.
-pub const PERMISSIONS: [(&str, &str, bool); 12] = [
+pub const PERMISSIONS: [(&str, &str, bool); 15] = [
     ("kpi:read", "대시보드 요약 카드(잔액·목표·지출)", false),
     ("calendar:spend", "캘린더 · 지출(날짜별 합계)", false),
     ("calendar:income", "캘린더 · 수입", false),
@@ -1510,6 +1528,9 @@ pub const PERMISSIONS: [(&str, &str, bool); 12] = [
     ("checklist:read", "출납 체크리스트 보기", true),
     ("checklist:approve", "출납 승인", true),
     ("history:read", "변경 기록", false),
+    ("reports:read", "소비 평가 보고서", false),
+    ("budgets:read", "카테고리 예산·추천", false),
+    ("budgets:write", "카테고리 예산 저장", false),
     ("plan:write", "돈 계획 저장", false),
 ];
 

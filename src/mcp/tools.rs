@@ -17,6 +17,7 @@ use tyange_cms_api::auth::authorization::AuthenticatedUser;
 
 use super::images::{ImageRehoster, RehostReport};
 use crate::models::{AppState, Tag, UpdatePostRequest, UploadPostRequest};
+use crate::spend_reports;
 use crate::spend::{self, NewSpend, Outcome, Telegram};
 use crate::utils::parse_tags;
 
@@ -165,6 +166,32 @@ pub struct RevokeApiKeyArgs {
     pub api_key_id: i64,
     /// 폐기할 키의 이름을 정확히(list_api_keys 결과 그대로).
     pub confirm_name: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CycleAnalysisArgs {
+    /// 평가할 주기의 첫날(`YYYY-MM-DD`). 생략하면 가장 최근에 끝난 주기. 보내면 cycle_end 도 함께.
+    pub cycle_start: Option<String>,
+    /// 평가할 주기의 마지막 날(`YYYY-MM-DD`, 포함).
+    pub cycle_end: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SaveReportArgs {
+    /// 주기의 첫날(`YYYY-MM-DD`). 같은 첫날의 보고서가 있으면 덮어쓴다.
+    pub cycle_start: String,
+    /// 주기의 마지막 날(`YYYY-MM-DD`, 포함).
+    pub cycle_end: String,
+    /// 보고서 제목(1~80자). 예: `11/10~12/9 소비 평가`
+    pub title: String,
+    /// 평가 본문(마크다운, 1~20000자).
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ApplyRecommendationArgs {
+    /// 추천 예산을 그대로 등록할 카테고리. 생략하면 추천 금액이 있는 카테고리 전부.
+    pub categories: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -777,6 +804,119 @@ impl CmsTools {
             }
             Err(err) => Ok(fail(key_error_text(err))),
         }
+    }
+
+    #[tool(
+        description = "주기(월급일 기준, 보통 10일~다음 달 9일) 하나의 소비를 평가하는 데 쓸 숫자를 한 번에 돌려준다: 카테고리별 합계·건수·비중·예산 대비, 일별 합계, 요일별, 큰 결제 10건, 3번 이상 간 가맹점, 앞의 두 주기와 비교(결제 기록 + 예전 카드 명세서 기준 데이터), 카테고리별 예산 추천. 평가를 쓰기 전에 먼저 부른다. cycle_start·cycle_end 를 생략하면 가장 최근에 끝난 주기다.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_cycle_analysis_data(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<CycleAnalysisArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(result) = user_of(&parts) {
+            return Ok(result);
+        }
+        let now = chrono::Utc::now();
+        let today = spend_reports::kst_today(now);
+        let start_day = spend_reports::cycle_start_day(&self.state.db).await;
+        let (start, end) = match (&args.cycle_start, &args.cycle_end) {
+            (Some(s), Some(e)) => match (chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d"), chrono::NaiveDate::parse_from_str(e, "%Y-%m-%d")) {
+                (Ok(s), Ok(e)) if s <= e && (e - s).num_days() <= 400 => (s, e),
+                _ => return Ok(fail("cycle_start·cycle_end 는 YYYY-MM-DD 이고 시작 ≤ 끝(최대 400일)이어야 합니다.")),
+            },
+            (None, None) => spend_reports::last_ended_cycle(today, start_day),
+            _ => return Ok(fail("cycle_start 와 cycle_end 는 함께 보내야 합니다.")),
+        };
+        let data = spend_reports::cycle_analysis(&self.state.db, start, end, now).await.map_err(internal)?;
+        Ok(ok_json(data))
+    }
+
+    #[tool(
+        description = "소비 평가 보고서를 저장한다(같은 cycle_start 가 있으면 덮어씀). 웹의 '평가 보고서' 목록·상세 화면에 나온다. 본문은 마크다운: 한 줄 총평, 카테고리별 해석, 이전 주기와 비교, 눈에 띄는 결제, 예산 대비, 다음 주기에 해 볼 일 순서를 권장한다. get_cycle_analysis_data 의 숫자만 근거로 쓰고 없는 값을 지어내지 않는다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn save_spend_report(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<SaveReportArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let user = match user_of(&parts) {
+            Ok(user) => user,
+            Err(result) => return Ok(result),
+        };
+        let (Ok(s), Ok(e)) = (chrono::NaiveDate::parse_from_str(&args.cycle_start, "%Y-%m-%d"), chrono::NaiveDate::parse_from_str(&args.cycle_end, "%Y-%m-%d")) else {
+            return Ok(fail("cycle_start·cycle_end 는 YYYY-MM-DD 여야 합니다."));
+        };
+        if s > e || (e - s).num_days() > 400 {
+            return Ok(fail("기간은 시작 ≤ 끝, 최대 400일이어야 합니다."));
+        }
+        let title = args.title.trim();
+        if title.is_empty() || title.chars().count() > 80 {
+            return Ok(fail("title 은 1~80자여야 합니다."));
+        }
+        let body = args.body.trim();
+        if body.is_empty() || body.chars().count() > 20_000 {
+            return Ok(fail("body 는 1~20000자여야 합니다."));
+        }
+        let (id, replaced) = spend_reports::save_report(&self.state.db, &s.to_string(), &e.to_string(), title, body).await.map_err(internal)?;
+        let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+        spend::audit(&self.state.db, &format!("MCP {actor}"), if replaced { "평가 보고서 수정" } else { "평가 보고서 저장" }, &format!("{s} ~ {e}")).await;
+        Ok(ok_json(serde_json::json!({ "report_id": id, "replaced": replaced, "cycle_start": s.to_string(), "cycle_end": e.to_string() })))
+    }
+
+    #[tool(
+        description = "저장된 소비 평가 보고서 목록(주기 시작일 최신순). 본문은 싣지 않는다.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_spend_reports(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
+        if let Err(result) = user_of(&parts) {
+            return Ok(result);
+        }
+        let rows = spend_reports::list_reports(&self.state.db).await.map_err(internal)?;
+        let reports: Vec<_> = rows.into_iter().map(|r| serde_json::json!({ "report_id": r.report_id, "cycle_start": r.cycle_start, "cycle_end": r.cycle_end, "title": r.title })).collect();
+        Ok(ok_json(serde_json::json!({ "reports": reports })))
+    }
+
+    #[tool(
+        description = "최근 90일 소비(결제 기록 + 예전 카드 명세서 기준 데이터)로 카테고리별 월 예산을 추천한다: 월 환산 평균, 추천 예산(평균 + 10% 여유, 5,000원 단위 올림), 지금 한도, 데이터가 덮는 날수.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_budget_recommendation(&self, Extension(parts): Extension<Parts>) -> Result<CallToolResult, ErrorData> {
+        if let Err(result) = user_of(&parts) {
+            return Ok(result);
+        }
+        let set = spend_reports::recommend(&self.state.db, chrono::Utc::now()).await.map_err(internal)?;
+        let items: Vec<_> = set.items.iter().map(|r| serde_json::json!({ "category": r.category, "average_monthly": r.average_monthly, "suggested": r.suggested, "current_limit": r.current_limit })).collect();
+        Ok(ok_json(serde_json::json!({ "window": { "start": set.window_start.to_string(), "end": set.window_end.to_string(), "covered_days": set.covered_days }, "items": items })))
+    }
+
+    #[tool(
+        description = "추천 예산(get_budget_recommendation 의 suggested)을 그대로 카테고리 예산으로 등록한다. categories 를 생략하면 추천 금액이 있는 카테고리 전부. 이전 한도를 함께 돌려준다. 사용자가 추천대로 등록하라고 분명히 말했을 때만 쓴다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn apply_budget_recommendation(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<ApplyRecommendationArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let user = match user_of(&parts) {
+            Ok(user) => user,
+            Err(result) => return Ok(result),
+        };
+        let set = spend_reports::recommend(&self.state.db, chrono::Utc::now()).await.map_err(internal)?;
+        let mut changes = Vec::new();
+        for r in set.items.iter().filter(|r| r.suggested > 0) {
+            if args.categories.as_ref().is_some_and(|c| !c.iter().any(|x| x.trim() == r.category)) {
+                continue;
+            }
+            let before = spend::set_limit(&self.state.db, &r.category, Some(r.suggested)).await.map_err(internal)?;
+            changes.push(serde_json::json!({ "category": r.category, "previous": before, "limit": r.suggested }));
+        }
+        let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+        spend::audit(&self.state.db, &format!("MCP {actor}"), "추천 예산 등록", &format!("카테고리 {}건", changes.len())).await;
+        Ok(ok_json(serde_json::json!({ "applied": changes })))
     }
 
     #[tool(
