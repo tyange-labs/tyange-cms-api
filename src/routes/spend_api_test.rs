@@ -1478,3 +1478,20 @@ async fn period_rolls_to_the_current_cycle_when_it_has_ended_and_the_balance_tim
     let v: Value = serde_json::from_str(&spend::plan_json(&h.pool).await.unwrap().unwrap()).unwrap();
     assert_eq!((v["period_start"].as_str(), v["period_end"].as_str()), (Some("2026-11-10"), Some("2026-12-09")));
 }
+
+#[tokio::test]
+async fn plan_item_keeps_the_in_card_flag() {
+    let h = harness(None).await;
+    h.admin_put(
+        "/spend/plan",
+        json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [
+            { "date": "2026-12-15", "title": "가 할부", "amount": 1000, "kind": "info", "repeat": "monthly", "layer": "fixed", "in_card": true },
+            { "date": "2026-12-15", "title": "나 구독", "amount": 500, "kind": "info", "repeat": "monthly", "layer": "fixed" }
+        ] }),
+    )
+    .await;
+    let (_, got) = h.admin_get("/spend/plan").await;
+    let items = got["data"]["plan"]["items"].as_array().unwrap();
+    assert_eq!(items[0]["in_card"], true);
+    assert!(items[1].get("in_card").is_none() || items[1]["in_card"].is_null());
+}
