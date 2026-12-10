@@ -1061,7 +1061,7 @@ pub async fn list_audit(pool: &SqlitePool, limit: i64) -> sqlx::Result<Vec<Audit
 }
 
 // ───────────────────────── 지금 남은 돈(알림용) ─────────────────────────
-// 화면(spend-web `lib/aggregate.ts`의 balanceSeries·lowPoint)과 같은 계산이다. 둘이 어긋나지 않게 함께 고친다.
+// 화면(tyange-money `lib/aggregate.ts`의 balanceSeries·lowPoint)과 같은 계산이다. 둘이 어긋나지 않게 함께 고친다.
 
 #[derive(serde::Deserialize)]
 struct PlanLite {
