@@ -1477,6 +1477,9 @@ async fn period_rolls_to_the_current_cycle_when_it_has_ended_and_the_balance_tim
     spend::expire_target(&h.pool, at("2026-12-10T00:00:00+09:00")).await.unwrap();
     let v: Value = serde_json::from_str(&spend::plan_json(&h.pool).await.unwrap().unwrap()).unwrap();
     assert_eq!((v["period_start"].as_str(), v["period_end"].as_str()), (Some("2026-11-10"), Some("2026-12-09")));
+}
+
+#[tokio::test]
 async fn plan_item_keeps_the_in_card_flag() {
     let h = harness(None).await;
     h.admin_put(
