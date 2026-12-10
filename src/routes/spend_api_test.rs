@@ -1445,3 +1445,36 @@ async fn notice_endpoint_joins_a_separate_title_with_the_body() {
     assert_eq!(status, StatusCode::OK);
     assert!(got["data"]["kind"].as_str().unwrap().starts_with("withdrawal"));
 }
+
+#[tokio::test]
+async fn period_rolls_to_the_current_cycle_when_it_has_ended_and_the_balance_time_is_known() {
+    let h = harness(None).await;
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&chrono::Utc);
+    let set = |extra: Value| {
+        let mut p = json!({ "cycle_start_day": 10, "allowance_target": 400000, "kept": 500000, "holding": 0, "items": [], "period_start": "2026-11-10", "period_end": "2026-12-09" });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    // 기준 시각이 있으면 종료일 다음 날 새 주기로 넘어가고 목표는 꺼진다. 잔액 등 나머지는 그대로.
+    h.admin_put("/spend/plan", set(json!({ "balance_at": "2026-12-09T08:00:00+09:00" }))).await;
+    assert!(!spend::expire_target(&h.pool, at("2026-12-09T23:59:00+09:00")).await.unwrap(), "종료일 당일까지는 그대로");
+    assert!(spend::expire_target(&h.pool, at("2026-12-10T00:00:00+09:00")).await.unwrap());
+    let v: Value = serde_json::from_str(&spend::plan_json(&h.pool).await.unwrap().unwrap()).unwrap();
+    assert_eq!((v["period_start"].as_str(), v["period_end"].as_str()), (Some("2026-12-10"), Some("2027-01-09")));
+    assert_eq!((v["kept"].as_i64(), v["allowance_target"].as_i64()), (Some(500000), Some(0)));
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_audit WHERE action = '기간 자동 이동'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 1);
+    // 새 기간 안에서는 더 하지 않는다. 몇 주기를 건너뛰어도 오늘이 속한 주기로 간다.
+    assert!(!spend::expire_target(&h.pool, at("2026-12-20T09:00:00+09:00")).await.unwrap());
+    assert!(spend::expire_target(&h.pool, at("2027-03-15T09:00:00+09:00")).await.unwrap());
+    let v: Value = serde_json::from_str(&spend::plan_json(&h.pool).await.unwrap().unwrap()).unwrap();
+    assert_eq!((v["period_start"].as_str(), v["period_end"].as_str()), (Some("2027-03-10"), Some("2027-04-09")));
+
+    // 기준 시각이 없으면 kept가 "기간 시작 때 가진 돈"이라 기간을 옮기지 않는다.
+    h.admin_put("/spend/plan", set(json!({}))).await;
+    spend::expire_target(&h.pool, at("2026-12-10T00:00:00+09:00")).await.unwrap();
+    let v: Value = serde_json::from_str(&spend::plan_json(&h.pool).await.unwrap().unwrap()).unwrap();
+    assert_eq!((v["period_start"].as_str(), v["period_end"].as_str()), (Some("2026-11-10"), Some("2026-12-09")));
+}
