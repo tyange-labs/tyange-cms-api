@@ -139,6 +139,9 @@ pub struct PlanItem {
     /// 이미 카드대금 안에 들어 있는 항목(예: 카드 할부). 예산 화면의 고정비용에는 더하지만 캘린더에서는 카드대금과 겹쳐 두 번 보이지 않게 숨긴다. 표시 전용이다.
     #[serde(default)]
     pub in_card: Option<bool>,
+    /// 이 항목이 포함돼 있는 카드대금(부모)의 이름. 있으면 자식 항목이다 — 캘린더에는 부모(카드대금)만 보이고, 예산 화면은 부모 아래에 자식을 묶어 보이며, 고정비용 합에는 그대로 더한다. `in_card`를 대신한다(`in_card: true`도 계속 자식으로 본다).
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 /// 사용자가 정한 돈 계획. 금액은 코드·저장소가 아니라 DB에만 둔다.
@@ -415,6 +418,11 @@ fn validate_plan(plan: &Plan) -> Result<(), String> {
         }
         if !matches!(item.kind.as_str(), "expense" | "income" | "info") {
             return Err(format!("items[{i}].kind 는 expense, income, info 중 하나여야 합니다."));
+        }
+        if let Some(parent) = item.parent.as_deref().filter(|p| !p.trim().is_empty()) {
+            if parent == item.title || !plan.items.iter().any(|o| o.title == parent && o.parent.as_deref().map_or(true, |p| p.trim().is_empty())) {
+                return Err(format!("items[{i}].parent 는 같은 계획에 있는 다른 (자식이 아닌) 항목의 이름이어야 합니다."));
+            }
         }
     }
     match (plan.period_start.as_deref(), plan.period_end.as_deref()) {

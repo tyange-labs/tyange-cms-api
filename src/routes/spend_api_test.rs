@@ -1495,3 +1495,20 @@ async fn plan_item_keeps_the_in_card_flag() {
     assert_eq!(items[0]["in_card"], true);
     assert!(items[1].get("in_card").is_none() || items[1]["in_card"].is_null());
 }
+
+#[tokio::test]
+async fn plan_item_parent_must_name_another_top_level_item() {
+    let h = harness(None).await;
+    let plan = |parent: &str| json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 0, "holding": 0, "items": [
+        { "date": "2026-12-15", "title": "가카드 대금", "amount": -5000, "kind": "expense", "repeat": "monthly" },
+        { "date": "2026-12-15", "title": "가 할부", "amount": 1000, "kind": "info", "repeat": "monthly", "layer": "fixed", "parent": parent }
+    ] });
+    let (status, _) = h.admin_put("/spend/plan", plan("없는 카드")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = h.admin_put("/spend/plan", plan("가 할부")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "자기 자신은 부모가 될 수 없다");
+    let (status, _) = h.admin_put("/spend/plan", plan("가카드 대금")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, got) = h.admin_get("/spend/plan").await;
+    assert_eq!(got["data"]["plan"]["items"][1]["parent"], "가카드 대금");
+}
