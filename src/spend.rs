@@ -16,6 +16,12 @@ use sqlx::{query, query_as, query_scalar, SqlitePool};
 pub const DEFAULT_CATEGORY: &str = "미분류";
 /// 예산 안의 예비비(국가재정법 제22조의 예비비에 해당). 결제가 분류되는 카테고리가 아니라 한도 한 줄로만 존재한다.
 pub const RESERVE_CATEGORY: &str = "예비비";
+/// 필수(보호) 카테고리 — 카테고리별 한도가 곧 필수 몫이다(2026-12-10 사용자 결정). 그 밖의 카테고리(편의점·쇼핑·외식·택시·간편결제·미분류 …)는
+/// 재량이고, 재량은 카테고리별 한도 대신 **한 숫자**(`flex_budget`)로 관리한다. 재량을 넘겨 써도 필수 몫을 몰래 쓰지 않는다.
+pub const ESSENTIAL_CATEGORIES: [&str; 6] = ["의료", "배달", "카페", "구독", "교통", RESERVE_CATEGORY];
+pub fn is_essential(category: &str) -> bool {
+    ESSENTIAL_CATEGORIES.contains(&category)
+}
 /// 추천 예비비 = 카테고리 추천 예산 합의 이 비율(%).
 pub const RESERVE_PERCENT: i64 = 10;
 /// 단축어가 가맹점명을 비워 보낸 결제에 붙이는 이름(카테고리는 `미분류`).
@@ -476,33 +482,48 @@ pub struct AlertInput<'a> {
     /// 퍼센트 예산이면 true: `month_total`은 계획의 보는 기간 합계이고 문구가 "이번 기간"이 된다.
     /// 돈 계획이 있으면 지금 남은 돈·안전하게 쓸 수 있는 돈. 없으면 `None`(그 줄을 뺀다).
     pub balance: Option<Balance>,
+    /// 필수 보호 + 재량 한 숫자로 계산한 쓸 수 있는 돈. 재량 한 숫자가 정해져 있을 때만 쓴다(없으면 `None` — 예전 문구).
+    pub spendable: Option<&'a Spendable>,
 }
 
 /// 알림 문구. 한도 80% 이상이면 `⚠️ 한도 임박`, 한도 이상이면 `🚨 한도 초과!`를 붙인다.
+/// 재량 한 숫자가 정해져 있으면 재량 결제는 그 숫자로 비교하고("재량 12,000원 / 150,000원"), 쓸 수 있는 돈과 하루 한도를 싣는다.
 pub fn build_message(input: &AlertInput) -> String {
-    let lvl = input.month_limit.map_or(Level::Normal, |l| level(input.month_total, l));
+    let flex = input.spendable.filter(|s| s.flex_budget.is_some() && !is_essential(input.category));
+    let lvl = match flex {
+        Some(sp) => level(sp.flex_spent, sp.flex_budget.unwrap_or(0)),
+        None => input.month_limit.map_or(Level::Normal, |l| level(input.month_total, l)),
+    };
+    let eating_essential = input.spendable.is_some_and(|s| s.cash_free < 0);
     let prefix = if input.amount < 0 {
         "↩️ 취소 " // 취소·환불은 한도 경고 대신 취소로 표시한다
+    } else if flex.is_some() && eating_essential {
+        "🚨 필수 몫을 쓰는 중! "
     } else {
-        match lvl {
-            Level::Over => "🚨 한도 초과! ",
-            Level::Warn => "⚠️ 한도 임박 ",
-            Level::Normal => "",
+        match (flex.is_some(), lvl) {
+            (true, Level::Over) => "🚨 재량 초과! ",
+            (true, Level::Warn) => "⚠️ 재량 임박 ",
+            (false, Level::Over) => "🚨 한도 초과! ",
+            (false, Level::Warn) => "⚠️ 한도 임박 ",
+            (_, Level::Normal) => "",
         }
     };
     let span = "이번 달";
-    let month_line = match input.month_limit {
-        Some(limit) => format!(
-            "{span} {}원 / {}원 ({}%)",
-            format_won(input.month_total),
-            format_won(limit),
-            percent(input.month_total, limit)
-        ),
-        None => format!("{span} {}원 (한도 없음)", format_won(input.month_total)),
+    let month_line = match flex {
+        Some(sp) => {
+            let f = sp.flex_budget.unwrap_or(0);
+            format!("재량 {}원 / {}원 ({}%)", format_won(sp.flex_spent), format_won(f), percent(sp.flex_spent, f))
+        }
+        None => match input.month_limit {
+            Some(limit) => format!("{span} {}원 / {}원 ({}%)", format_won(input.month_total), format_won(limit), percent(input.month_total, limit)),
+            None => format!("{span} {}원 (한도 없음)", format_won(input.month_total)),
+        },
     };
-    let balance_line = input.balance.map_or(String::new(), |b| {
-        format!("\n남은 돈 {}원 · 안전하게 쓸 수 있는 돈 {}원", format_won(b.now), format_won(b.safe))
-    });
+    let balance_line = match (input.balance, input.spendable.filter(|s| s.flex_budget.is_some())) {
+        (Some(b), Some(sp)) => format!("\n남은 돈 {}원 · 쓸 수 있는 돈 {}원 (하루 {}원)", format_won(b.now), format_won(sp.spendable), format_won(sp.per_day)),
+        (Some(b), None) => format!("\n남은 돈 {}원 · 안전하게 쓸 수 있는 돈 {}원", format_won(b.now), format_won(b.safe)),
+        _ => String::new(),
+    };
     format!(
         "{prefix}{} {}원 ({}){balance_line}\n{month_line}\n이번 주 전체 {}원",
         input.category,
@@ -728,6 +749,7 @@ pub async fn record(
     let week_total = week_total(pool, new.spent_at).await?;
     let month_limit = month_limit(pool, &category).await?;
     let balance = balance_snapshot(pool, Utc::now()).await.unwrap_or(None);
+    let spendable_view = spendable(pool, Utc::now()).await.unwrap_or(None);
     let message = build_message(&AlertInput {
         category: &category,
         amount: new.amount,
@@ -736,8 +758,12 @@ pub async fn record(
         month_limit,
         week_total,
         balance,
+        spendable: spendable_view.as_ref(),
     });
-    let level = month_limit.map_or(Level::Normal, |l| level(month_total, l));
+    let level = match spendable_view.as_ref().filter(|s| s.flex_budget.is_some() && !is_essential(&category)) {
+        Some(sp) => level(sp.flex_spent, sp.flex_budget.unwrap_or(0)),
+        None => month_limit.map_or(Level::Normal, |l| level(month_total, l)),
+    };
     let notified = match (telegram, new.notify) {
         (Some(telegram), true) => match telegram.send(&message).await {
             Ok(()) => true,
@@ -1149,6 +1175,97 @@ fn occurrences_lite(items: &[PlanItemLite], from: NaiveDate, to: NaiveDate) -> V
         }
     }
     out
+}
+
+const FLEX_KEY: &str = "flex_budget";
+
+/// 재량 한 숫자(월 예산, 돈 주기 기준). 정해 두지 않았으면 `None`.
+pub async fn flex_budget(pool: &SqlitePool) -> sqlx::Result<Option<i64>> {
+    let raw: Option<String> = query_scalar("SELECT value FROM spend_meta WHERE key = ?").bind(FLEX_KEY).fetch_optional(pool).await?;
+    Ok(raw.and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0))
+}
+
+/// 재량 한 숫자를 정한다. `None`이면 없앤다. 이전 값을 돌려준다.
+pub async fn set_flex_budget(pool: &SqlitePool, value: Option<i64>) -> sqlx::Result<Option<i64>> {
+    let before = flex_budget(pool).await?;
+    match value {
+        Some(v) => {
+            query("INSERT INTO spend_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+                .bind(FLEX_KEY)
+                .bind(v.to_string())
+                .execute(pool)
+                .await?;
+        }
+        None => {
+            query("DELETE FROM spend_meta WHERE key = ?").bind(FLEX_KEY).execute(pool).await?;
+        }
+    }
+    Ok(before)
+}
+
+/// 필수 카테고리 하나의 이번 주기 현황.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EssentialUse {
+    pub category: String,
+    pub limit: i64,
+    pub spent: i64,
+    /// 남은 한도(0 미만은 0 — 넘겨 쓴 만큼을 다른 데서 메우지 않는다)
+    pub left: i64,
+}
+
+/// "쓸 수 있는 돈" 계산 결과.
+/// 쓸 수 있는 돈 = min(안전 잔액 − 필수 남은 한도, 재량 남은 한도). 재량 한 숫자가 없으면 앞의 값만.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spendable {
+    pub flex_budget: Option<i64>,
+    /// 이번 주기에 쓴 재량(필수가 아닌 모든 카테고리, 취소·환불 포함)
+    pub flex_spent: i64,
+    pub flex_left: Option<i64>,
+    pub essential: Vec<EssentialUse>,
+    pub essential_left: i64,
+    /// 오늘부터 기간 끝까지 예상 잔액의 최저점(`Balance::safe`)
+    pub safe: i64,
+    /// 안전 잔액에서 필수 남은 한도를 뺀 값 — 마이너스면 이미 필수 몫을 건드리고 있다.
+    pub cash_free: i64,
+    pub spendable: i64,
+    pub days_left: i64,
+    /// 하루 재량 한도(쓸 수 있는 돈 ÷ 남은 일수, 0 미만은 0)
+    pub per_day: i64,
+}
+
+/// 순수 계산. `limits`는 카테고리 월 한도 전부, `period_spent`는 이번 주기의 카테고리별 합계(취소·환불은 음수로 합쳐진다).
+pub fn spendable_from(view: &PlanView, today: NaiveDate, limits: &[(String, i64)], flex: Option<i64>, period_spent: &[(String, i64)]) -> Spendable {
+    let spent_of = |c: &str| period_spent.iter().find(|(k, _)| k == c).map_or(0, |(_, v)| *v);
+    let essential: Vec<EssentialUse> = limits
+        .iter()
+        .filter(|(c, _)| is_essential(c))
+        .map(|(c, l)| {
+            let spent = spent_of(c);
+            EssentialUse { category: c.clone(), limit: *l, spent, left: (*l - spent).max(0) }
+        })
+        .collect();
+    let essential_left: i64 = essential.iter().map(|e| e.left).sum();
+    let flex_spent: i64 = period_spent.iter().filter(|(c, _)| !is_essential(c)).map(|(_, v)| *v).sum();
+    let flex_left = flex.map(|f| (f - flex_spent).max(0));
+    let cash_free = view.balance.safe - essential_left;
+    let spendable = flex_left.map_or(cash_free, |f| cash_free.min(f));
+    let days_left = (view.end - today).num_days().max(1);
+    Spendable { flex_budget: flex, flex_spent, flex_left, essential, essential_left, safe: view.balance.safe, cash_free, spendable, days_left, per_day: spendable.max(0) / days_left }
+}
+
+/// 지금 쓸 수 있는 돈. 돈 계획이 없으면 `None`.
+pub async fn spendable(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Option<Spendable>> {
+    let Some(view) = plan_view(pool, now).await? else { return Ok(None) };
+    let from = utc_text(kst_midnight_utc(view.start));
+    let to = utc_text(kst_midnight_utc(view.end));
+    let period_spent: Vec<(String, i64)> = query_as("SELECT category, SUM(amount) FROM spend_log WHERE spent_at >= ? AND spent_at < ? GROUP BY category")
+        .bind(from)
+        .bind(to)
+        .fetch_all(pool)
+        .await?;
+    let limits = all_limits(pool).await?;
+    let flex = flex_budget(pool).await?;
+    Ok(Some(spendable_from(&view, now.with_timezone(&kst()).date_naive(), &limits, flex, &period_spent)))
 }
 
 /// `Balance`와 그 계산에 쓴 기간 `[start, end)`.
@@ -1791,6 +1908,7 @@ mod tests {
             month_limit: Some(100_000),
             week_total: 10_000,
             balance: None,
+            spendable: None,
         };
         let msg = build_message(&input);
         assert!(msg.starts_with("↩️ 취소 카페 -3,000원 (매머드익스프레스)"), "{msg}");
@@ -1909,6 +2027,7 @@ mod tests {
             month_limit: Some(100_000),
             week_total: 31_500,
             balance: None,
+            spendable: None,
         };
         assert_eq!(
             build_message(&input),
@@ -1921,7 +2040,7 @@ mod tests {
         );
         let over = AlertInput { month_total: 105_000, ..input };
         assert!(build_message(&over).starts_with("🚨 한도 초과! 편의점 5,000원"));
-        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1, balance: None };
+        let calm = AlertInput { month_total: 10_000, category: "편의점", amount: 5_000, merchant: "GS25", month_limit: Some(100_000), week_total: 1, balance: None, spendable: None };
         assert!(build_message(&calm).starts_with("편의점 5,000원 (GS25)"));
         let unlimited = AlertInput { month_limit: None, ..calm };
         assert!(build_message(&unlimited).contains("이번 달 10,000원 (한도 없음)"));
@@ -1937,6 +2056,7 @@ mod tests {
             month_limit: Some(100_000),
             week_total: 1_000,
             balance: None,
+            spendable: None,
         };
         assert!(build_message(&input).starts_with("미분류 1,000원 (가나다라마바사아자차카타파하가나다라마바…)"));
     }
@@ -2077,5 +2197,59 @@ mod tests {
         assert_eq!(list[0].pay_to.as_deref(), Some("X 1"));
         // 실제 날짜가 범위 밖이면 빠진다(1/1 → 1/4)
         assert!(checklist_occurrences(plan, d("2027-01-01"), d("2027-01-03")).is_empty());
+    }
+
+    fn flex_view(safe: i64) -> PlanView {
+        PlanView { balance: Balance { now: 500_000, safe }, start: d("2026-12-10"), end: d("2027-01-10") }
+    }
+    fn flex_limits() -> Vec<(String, i64)> {
+        [("교통", 40_000), ("카페", 60_000), ("편의점", 100_000), ("예비비", 50_000)].iter().map(|(c, l)| (c.to_string(), *l)).collect()
+    }
+    fn flex_spent() -> Vec<(String, i64)> {
+        [("교통", 10_000), ("카페", 70_000), ("편의점", 30_000), ("쇼핑", 20_000)].iter().map(|(c, l)| (c.to_string(), *l)).collect()
+    }
+
+    #[test]
+    fn spendable_protects_essentials_and_does_not_absorb_overspend() {
+        let sp = spendable_from(&flex_view(400_000), d("2026-12-10"), &flex_limits(), Some(150_000), &flex_spent());
+        // 필수 남은 한도: 교통 30,000 + 카페 0(70,000 써서 넘김, 다른 데서 메우지 않음) + 예비비 50,000
+        assert_eq!(sp.essential_left, 80_000);
+        // 재량 = 필수가 아닌 모든 카테고리의 지출(편의점 30,000 + 쇼핑 20,000)
+        assert_eq!((sp.flex_spent, sp.flex_left), (50_000, Some(100_000)));
+        assert_eq!(sp.cash_free, 320_000);
+        assert_eq!(sp.spendable, 100_000);
+        assert_eq!((sp.days_left, sp.per_day), (31, 3_225));
+    }
+
+    #[test]
+    fn spendable_without_a_flex_number_is_just_the_free_cash() {
+        let sp = spendable_from(&flex_view(400_000), d("2026-12-10"), &flex_limits(), None, &flex_spent());
+        assert_eq!((sp.flex_left, sp.spendable), (None, 320_000));
+    }
+
+    #[test]
+    fn spendable_goes_negative_when_essentials_are_already_eaten() {
+        let sp = spendable_from(&flex_view(50_000), d("2026-12-10"), &flex_limits(), Some(150_000), &flex_spent());
+        assert_eq!((sp.cash_free, sp.spendable, sp.per_day), (-30_000, -30_000, 0));
+    }
+
+    #[test]
+    fn alert_for_flex_spend_shows_flex_line_spendable_and_per_day() {
+        let sp = spendable_from(&flex_view(400_000), d("2026-12-10"), &flex_limits(), Some(150_000), &flex_spent());
+        let base = AlertInput { category: "쇼핑", amount: 20_000, merchant: "무신사", month_total: 20_000, month_limit: None, week_total: 20_000, balance: Some(Balance { now: 500_000, safe: 400_000 }), spendable: Some(&sp) };
+        let msg = build_message(&base);
+        assert!(msg.contains("재량 50,000원 / 150,000원 (33%)"), "{msg}");
+        assert!(msg.contains("남은 돈 500,000원 · 쓸 수 있는 돈 100,000원 (하루 3,225원)"), "{msg}");
+        assert!(!msg.contains("(한도 없음)"), "{msg}");
+        // 필수 카테고리는 그 카테고리 한도로 비교한다
+        let ess = build_message(&AlertInput { category: "교통", month_total: 10_000, month_limit: Some(40_000), amount: 1_500, ..base });
+        assert!(ess.contains("이번 달 10,000원 / 40,000원 (25%)"), "{ess}");
+        // 필수 몫을 건드리는 중이면 경고
+        let eaten = spendable_from(&flex_view(50_000), d("2026-12-10"), &flex_limits(), Some(150_000), &flex_spent());
+        let warn = build_message(&AlertInput { spendable: Some(&eaten), ..base });
+        assert!(warn.starts_with("🚨 필수 몫을 쓰는 중! "), "{warn}");
+        // 재량 한 숫자가 없으면 예전 문구
+        let old = build_message(&AlertInput { spendable: None, ..base });
+        assert!(old.contains("안전하게 쓸 수 있는 돈 400,000원") && old.contains("(한도 없음)"), "{old}");
     }
 }

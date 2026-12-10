@@ -304,6 +304,45 @@ pub struct Recommendations {
     /// 추천 예비비(카테고리 추천 합의 10%)
     pub reserve_suggested: i64,
     pub reserve_current: Option<i64>,
+    /// 필수(보호) 카테고리 이름들. 그 밖의 카테고리는 재량(한 숫자 `flex_current`)이다.
+    pub essential: Vec<String>,
+    /// 재량 한 숫자(월 예산). 정해 두지 않았으면 비어 있다.
+    pub flex_current: Option<i64>,
+}
+
+#[derive(Debug, Object)]
+pub struct EssentialUseView {
+    pub category: String,
+    pub limit: i64,
+    pub spent: i64,
+    /// 남은 한도(넘겨 쓴 만큼은 0 — 다른 데서 메우지 않는다)
+    pub left: i64,
+}
+
+/// 쓸 수 있는 돈 = min(안전 잔액 − 필수 남은 한도, 재량 남은 한도).
+#[derive(Debug, Object)]
+pub struct SpendableView {
+    pub flex_budget: Option<i64>,
+    pub flex_spent: i64,
+    pub flex_left: Option<i64>,
+    pub essential: Vec<EssentialUseView>,
+    pub essential_left: i64,
+    pub safe: i64,
+    pub cash_free: i64,
+    pub spendable: i64,
+    pub days_left: i64,
+    pub per_day: i64,
+}
+
+#[derive(Debug, serde::Deserialize, Object)]
+pub struct FlexRequest {
+    /// 재량 한 숫자(월 예산, 원). 비우면 없앤다.
+    pub flex_budget: Option<i64>,
+}
+
+#[derive(Debug, Object)]
+pub struct FlexView {
+    pub flex_budget: Option<i64>,
 }
 
 #[derive(Debug, Object)]
@@ -881,9 +920,41 @@ impl SpendApi {
             .collect();
         Ok(Json(ApiResponse {
             status: true,
-            data: Some(Recommendations { window_start: set.window_start.to_string(), window_end: set.window_end.to_string(), covered_days: set.covered_days, items, reserve_suggested: set.reserve_suggested, reserve_current: set.reserve_current }),
+            data: Some(Recommendations { window_start: set.window_start.to_string(), window_end: set.window_end.to_string(), covered_days: set.covered_days, items, reserve_suggested: set.reserve_suggested, reserve_current: set.reserve_current, essential: spend::ESSENTIAL_CATEGORIES.iter().map(|c| c.to_string()).collect(), flex_current: spend::flex_budget(&self.state.db).await.map_err(db_error)? }),
             message: None,
         }))
+    }
+
+    /// 지금 쓸 수 있는 돈과 하루 한도(필수는 보호하고 재량은 한 숫자로 본다). 돈 계획이 없으면 `data`가 비어 있다.
+    #[oai(path = "/spend/spendable", method = "get")]
+    async fn get_spendable(&self, guard: AuthGuard) -> poem::Result<Json<ApiResponse<SpendableView>>> {
+        self.require(&guard.0, &["kpi:read", "budgets:read", "budgets:write"]).await?;
+        let data = spend::spendable(&self.state.db, Utc::now()).await.map_err(db_error)?.map(|s| SpendableView {
+            flex_budget: s.flex_budget,
+            flex_spent: s.flex_spent,
+            flex_left: s.flex_left,
+            essential: s.essential.into_iter().map(|e| EssentialUseView { category: e.category, limit: e.limit, spent: e.spent, left: e.left }).collect(),
+            essential_left: s.essential_left,
+            safe: s.safe,
+            cash_free: s.cash_free,
+            spendable: s.spendable,
+            days_left: s.days_left,
+            per_day: s.per_day,
+        });
+        Ok(Json(ApiResponse { status: true, data, message: None }))
+    }
+
+    /// 재량 한 숫자(월 예산)를 정한다. 비우면 없앤다.
+    #[oai(path = "/spend/flex", method = "put")]
+    async fn put_flex(&self, guard: AuthGuard, body: Json<FlexRequest>) -> poem::Result<Json<ApiResponse<FlexView>>> {
+        self.require(&guard.0, &["budgets:write"]).await?;
+        if body.0.flex_budget.is_some_and(|m| !(1..=spend::MAX_MONTHLY_LIMIT).contains(&m)) {
+            return Err(bad_request("flex_budget 은 1 이상의 원 단위 정수여야 합니다."));
+        }
+        spend::set_flex_budget(&self.state.db, body.0.flex_budget).await.map_err(db_error)?;
+        let actor = spend::actor_label(&self.state.db, &guard.0.user_id, guard.0.api_key_id).await;
+        spend::audit(&self.state.db, &actor, "재량 예산 저장", if body.0.flex_budget.is_some() { "재량 한 숫자 변경" } else { "재량 한 숫자 해제" }).await;
+        Ok(Json(ApiResponse { status: true, data: Some(FlexView { flex_budget: body.0.flex_budget }), message: None }))
     }
 
     /// 카테고리 예산(고정 금액)을 여러 개 한 번에 정한다. `monthly_limit`를 비우면 그 카테고리 한도를 없앤다.

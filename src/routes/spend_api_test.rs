@@ -1512,3 +1512,41 @@ async fn plan_item_parent_must_name_another_top_level_item() {
     let (_, got) = h.admin_get("/spend/plan").await;
     assert_eq!(got["data"]["plan"]["items"][1]["parent"], "가카드 대금");
 }
+
+#[tokio::test]
+async fn flex_budget_roundtrip_and_spendable_endpoint() {
+    let h = harness(None).await;
+    // 정해 두기 전: 없음. 계획이 없으면 spendable 은 비어 있다.
+    let (_, rec) = h.admin_get("/spend/budget-recommendation").await;
+    assert!(rec["data"]["flex_current"].is_null());
+    assert!(rec["data"]["essential"].as_array().unwrap().iter().any(|c| c == "교통"));
+    assert!(!rec["data"]["essential"].as_array().unwrap().iter().any(|c| c == "쇼핑"));
+    let (_, none) = h.admin_get("/spend/spendable").await;
+    assert!(none["data"].is_null());
+
+    assert_eq!(h.admin_put("/spend/flex", json!({ "flex_budget": 0 })).await.0, StatusCode::BAD_REQUEST);
+    let (status, put) = h.admin_put("/spend/flex", json!({ "flex_budget": 150_000 })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(put["data"]["flex_budget"], 150_000);
+    let (_, rec) = h.admin_get("/spend/budget-recommendation").await;
+    assert_eq!(rec["data"]["flex_current"], 150_000);
+
+    // 계획이 있으면 쓸 수 있는 돈이 나온다(지금 시각으로 센 30만 원, 일정 없음)
+    let now_kst = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
+    let mut plan = small_plan();
+    plan["kept"] = json!(300_000);
+    plan["period_start"] = json!((now_kst - chrono::Duration::days(2)).format("%Y-%m-%d").to_string());
+    plan["period_end"] = json!((now_kst + chrono::Duration::days(20)).format("%Y-%m-%d").to_string());
+    plan["balance_at"] = json!((now_kst - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
+    let (status, sp) = h.admin_get("/spend/spendable").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sp["data"]["flex_budget"], 150_000);
+    assert_eq!(sp["data"]["flex_left"], 150_000);
+    assert!(sp["data"]["spendable"].as_i64().unwrap() <= 150_000);
+    assert!(sp["data"]["days_left"].as_i64().unwrap() >= 20);
+
+    // 해제
+    let (_, cleared) = h.admin_put("/spend/flex", json!({})).await;
+    assert!(cleared["data"]["flex_budget"].is_null());
+}
