@@ -1550,3 +1550,25 @@ async fn flex_budget_roundtrip_and_spendable_endpoint() {
     let (_, cleared) = h.admin_put("/spend/flex", json!({})).await;
     assert!(cleared["data"]["flex_budget"].is_null());
 }
+
+#[tokio::test]
+async fn kakaobank_card_payment_notice_records_a_spend_once() {
+    let h = notice_harness().await;
+    let key = h.create_key("spend").await;
+    let notice = json!({ "title": "카드 결제 5,300원", "text": "체크카드(8153) | 지에스(GS)25 구로지" });
+    let (status, got) = h.call("post", "/spend/notice", &key, Some(notice.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(got["data"]["kind"], "card_recorded");
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = 5300 AND merchant LIKE '%GS%'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 1);
+    // 같은 결제를 지갑 자동화가 먼저 적었거나 알림이 다시 와도 두 번 적지 않는다
+    let (_, again) = h.call("post", "/spend/notice", &key, Some(notice)).await;
+    assert_eq!(again["data"]["kind"], "card_duplicate");
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = 5300").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 1);
+    // 취소는 음수로 기록된다(금액이 다르므로 중복이 아니다)
+    let (_, cancel) = h.call("post", "/spend/notice", &key, Some(json!({ "text": "카드 결제 취소 5,300원 체크카드(8153) | 지에스(GS)25 구로지" }))).await;
+    assert_eq!(cancel["data"]["kind"], "card_recorded");
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = -5300").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 1);
+}
