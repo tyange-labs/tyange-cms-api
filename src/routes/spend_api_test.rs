@@ -1555,13 +1555,13 @@ async fn flex_budget_roundtrip_and_spendable_endpoint() {
 async fn kakaobank_card_payment_notice_records_a_spend_once() {
     let h = notice_harness().await;
     let key = h.create_key("spend").await;
-    let notice = json!({ "title": "카드 결제 5,300원", "text": "체크카드(8153) | 지에스(GS)25 구로지" });
+    let notice = json!({ "title": "카드 결제 5,300원", "text": "체크카드(1234) | 지에스(GS)25 구로지" });
     // 실제 알림 캡처(가맹점이 잘려 있어도 규칙으로 분류된다)
-    let (status, real) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "카드 결제 21,100원", "text": "체크카드(8153) | 변재영정신건강의학" }))).await;
+    let (status, real) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "카드 결제 20,000원", "text": "체크카드(1234) | 가 병원 본점" }))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(real["data"]["kind"], "card_recorded");
-    let (cat, card): (String, String) = sqlx::query_as("SELECT category, card FROM spend_log WHERE amount = 21100").fetch_one(&h.pool).await.unwrap();
-    assert_eq!((cat.as_str(), card.as_str()), ("의료", "카카오뱅크 체크카드(8153)"));
+    let (cat, card): (String, String) = sqlx::query_as("SELECT category, card FROM spend_log WHERE amount = 20000").fetch_one(&h.pool).await.unwrap();
+    assert_eq!((cat.as_str(), card.as_str()), ("의료", "카카오뱅크 체크카드(1234)"));
     let (status, got) = h.call("post", "/spend/notice", &key, Some(notice.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got["data"]["kind"], "card_recorded");
@@ -1573,7 +1573,7 @@ async fn kakaobank_card_payment_notice_records_a_spend_once() {
     let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = 5300").fetch_one(&h.pool).await.unwrap();
     assert_eq!(n, 1);
     // 취소는 음수로 기록된다(금액이 다르므로 중복이 아니다)
-    let (_, cancel) = h.call("post", "/spend/notice", &key, Some(json!({ "text": "카드 결제 취소 5,300원 체크카드(8153) | 지에스(GS)25 구로지" }))).await;
+    let (_, cancel) = h.call("post", "/spend/notice", &key, Some(json!({ "text": "카드 결제 취소 5,300원 체크카드(1234) | 지에스(GS)25 구로지" }))).await;
     assert_eq!(cancel["data"]["kind"], "card_recorded");
     let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = -5300").fetch_one(&h.pool).await.unwrap();
     assert_eq!(n, 1);
@@ -1587,15 +1587,15 @@ async fn checking_a_fixed_payment_moves_it_out_of_upcoming_in_the_balance() {
     let plan = json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 500_000, "holding": 0,
         "period_start": day(-3), "period_end": day(20),
         "balance_at": (now_kst - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-        "items": [{ "date": day(-1), "title": "보험", "amount": 66_577, "kind": "expense", "repeat": null, "checklist": true }] });
+        "items": [{ "date": day(-1), "title": "보험", "amount": 60_000, "kind": "expense", "repeat": null, "checklist": true }] });
     assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
     let now = chrono::Utc::now();
     // 확인 전: 날짜(어제)가 지났어도 아직 앞으로 나갈 돈
     let v = spend::plan_view(&h.pool, now).await.unwrap().unwrap();
-    assert_eq!((v.balance.now, v.balance.safe), (500_000, 433_423));
+    assert_eq!((v.balance.now, v.balance.safe), (500_000, 440_000));
     // 확인 후: 나간 돈이 되어 지금 남은 돈이 줄고, 예상(safe)은 그대로
     let key = format!("보험|{}", day(-1));
     spend::set_approval(&h.pool, &key, spend::SINGLE_CHECK_ACTOR, true).await.unwrap();
     let v = spend::plan_view(&h.pool, now).await.unwrap().unwrap();
-    assert_eq!((v.balance.now, v.balance.safe), (433_423, 433_423));
+    assert_eq!((v.balance.now, v.balance.safe), (440_000, 440_000));
 }

@@ -2207,7 +2207,7 @@ mod tests {
             ("씨유영등포중앙점", "편의점"),
             ("지에스(GS)25 구로지타워몰점", "편의점"),
             ("한시까지약국", "의료"),
-            ("변재영정신건강의학과의원", "의료"),
+            ("가 병원 본점과의원", "의료"),
             ("모바일티머니선불형", "교통"),
             ("(주) 스마트로 - 파파존스당산점", "외식"),
             ("덮밥장사장구로지타워몰점", "외식"),
@@ -2312,7 +2312,7 @@ mod tests {
 
     fn confirm_plan() -> String {
         r#"{"cycle_start_day":10,"kept":500000,"balance_at":"2026-12-10T08:00:00+09:00","period_start":"2026-12-10","period_end":"2027-01-09","items":[
-            {"date":"2026-12-20","title":"보험","amount":-66577,"kind":"expense","repeat":"monthly","checklist":true},
+            {"date":"2026-12-20","title":"보험","amount":-60000,"kind":"expense","repeat":"monthly","checklist":true},
             {"date":"2026-12-26","title":"회비","amount":-1000,"kind":"expense","repeat":"monthly"}]}"#
             .to_string()
     }
@@ -2323,7 +2323,7 @@ mod tests {
         // 12/21: 보험 날짜(12/20)가 지났어도 확인 전이라 지금 남은 돈은 그대로, 앞으로 나갈 돈에는 들어 있다.
         let v = plan_view_from(&confirm_plan(), &[], day("2026-12-21"), &none).unwrap();
         assert_eq!(v.balance.now, 500_000);
-        assert_eq!(v.balance.safe, 500_000 - 66_577 - 1_000);
+        assert_eq!(v.balance.safe, 500_000 - 60_000 - 1_000);
     }
 
     #[test]
@@ -2334,12 +2334,12 @@ mod tests {
             let before = plan_view_from(&confirm_plan(), &[], day(today), &none).unwrap();
             let after = plan_view_from(&confirm_plan(), &[], day(today), &confirmed).unwrap();
             // 확인하면 나간 돈이 되어 지금 남은 돈이 줄고(오늘 기준), 기간 끝 예상(=safe의 끝)은 같다.
-            assert_eq!(after.balance.now, 500_000 - 66_577, "{today}");
+            assert_eq!(after.balance.now, 500_000 - 60_000, "{today}");
             assert_eq!(after.balance.safe, before.balance.safe, "{today}");
         }
         // 날짜가 되기 전에 미리 냈어도(12/15) 확인한 날부터 빠진다
         let early = plan_view_from(&confirm_plan(), &[], day("2026-12-15"), &confirmed).unwrap();
-        assert_eq!(early.balance.now, 433_423);
+        assert_eq!(early.balance.now, 440_000);
     }
 
     #[test]
