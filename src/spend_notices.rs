@@ -114,19 +114,17 @@ fn parse_kakao_card(text: &str) -> Option<Notice> {
     if amount <= 0 || !rest.contains('원') {
         return None;
     }
-    // 가맹점: 같은 줄의 '|' 뒤. 없으면 그 뒤 줄들 중 금액·잔액이 아닌 첫 줄.
-    let line_end = rest.find('\n').unwrap_or(rest.len());
-    let first_line = &rest[..line_end];
-    let merchant = first_line
+    // 실제 알림은 제목 "카드 결제 21,100원" + 본문 "체크카드(8153) | 가맹점"으로 따로 온다(iOS가 가맹점을 잘라 보이기도 한다).
+    // 그래서 줄을 가리지 않고 라벨 뒤 전체에서 '|' 뒤(같은 줄 끝까지)를 가맹점으로, `체크카드(숫자)`를 카드로 읽는다.
+    let merchant = rest
         .split_once('|')
-        .map(|(_, m)| m.trim().to_string())
+        .map(|(_, m)| m.lines().next().unwrap_or("").trim().to_string())
         .filter(|m| !m.is_empty())
-        .or_else(|| rest[line_end..].lines().map(str::trim).find(|l| !l.is_empty() && !l.contains("잔액") && !l.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '원')).map(str::to_string))
         .unwrap_or_else(|| "가맹점 미확인".to_string());
-    let card = first_line
+    let card = rest
         .find("체크카드(")
         .and_then(|i| {
-            let digits: String = first_line[i + "체크카드(".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            let digits: String = rest[i + "체크카드(".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
             (!digits.is_empty()).then_some(digits)
         })
         .map_or_else(|| "카카오뱅크".to_string(), |d| format!("카카오뱅크 체크카드({d})"));
@@ -380,8 +378,11 @@ mod tests {
     fn kakao_card_payment_notice_is_read() {
         let n = parse("카드 결제 5,300원 체크카드(8153) | 지에스(GS)25 구로지").unwrap();
         assert_eq!(n, Notice::CardPayment { amount: 5300, merchant: "지에스(GS)25 구로지".into(), card: "카카오뱅크 체크카드(8153)".into(), cancel: false });
-        // 제목과 본문이 따로 와도 한 덩어리로 읽는다
-        assert!(matches!(parse("카드 결제 5,300원\n체크카드(8153) | 우지커피"), Some(Notice::CardPayment { amount: 5300, .. })));
+        // 실제 알림 모양: 제목과 본문이 따로 온다(2026-12-12 캡처)
+        assert_eq!(
+            parse("카드 결제 21,100원\n체크카드(8153) | 변재영정신건강의학"),
+            Some(Notice::CardPayment { amount: 21100, merchant: "변재영정신건강의학".into(), card: "카카오뱅크 체크카드(8153)".into(), cancel: false })
+        );
         assert!(matches!(parse("카드 결제 취소 5,300원 체크카드(8153) | 우지커피"), Some(Notice::CardPayment { cancel: true, amount: 5300, .. })));
         // 신한 출금 알림과 섞이지 않는다
         assert!(matches!(parse(SHINHAN), Some(Notice::Withdrawal { .. })));

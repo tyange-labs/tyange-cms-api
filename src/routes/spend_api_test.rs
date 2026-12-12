@@ -1556,6 +1556,12 @@ async fn kakaobank_card_payment_notice_records_a_spend_once() {
     let h = notice_harness().await;
     let key = h.create_key("spend").await;
     let notice = json!({ "title": "카드 결제 5,300원", "text": "체크카드(8153) | 지에스(GS)25 구로지" });
+    // 실제 알림 캡처(가맹점이 잘려 있어도 규칙으로 분류된다)
+    let (status, real) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "카드 결제 21,100원", "text": "체크카드(8153) | 변재영정신건강의학" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(real["data"]["kind"], "card_recorded");
+    let (cat, card): (String, String) = sqlx::query_as("SELECT category, card FROM spend_log WHERE amount = 21100").fetch_one(&h.pool).await.unwrap();
+    assert_eq!((cat.as_str(), card.as_str()), ("의료", "카카오뱅크 체크카드(8153)"));
     let (status, got) = h.call("post", "/spend/notice", &key, Some(notice.clone())).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(got["data"]["kind"], "card_recorded");
