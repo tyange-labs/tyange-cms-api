@@ -208,7 +208,7 @@ pub struct Checklist {
 
 #[derive(Debug, serde::Deserialize, Object)]
 pub struct NoticeRequest {
-    /// 은행 알림 원문(광주은행 알림톡, 기업은행 문자, 신한 앱 출금 알림)의 본문
+    /// 은행 알림 원문(광주은행 알림톡, 기업은행 문자, 신한 앱 출금 알림, 카카오뱅크 체크카드 결제 알림)의 본문
     pub text: String,
     /// 알림 제목(신한 앱 출금 알림은 제목이 "출금"이고 본문이 금액 줄이다). 있으면 본문 앞에 한 줄로 붙여 읽는다.
     pub title: Option<String>,

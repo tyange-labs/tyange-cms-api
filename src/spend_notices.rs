@@ -2,6 +2,7 @@
 //!
 //! - **대출 사전 안내**(광주은행 알림톡, 기업은행 문자): 대출 끝자리·출금일·원금·이자·합계를 `spend_notice`에 저장한다.
 //!   체크리스트의 해당 회차는 계획 금액 대신 안내 금액(실제 금액)을 쓰고, 계획과 다르면 텔레그램으로 알린다.
+//! - **카카오뱅크 체크카드 결제 알림**("카드 결제 5,300원 체크카드(8153) | 가맹점"): 지출로 기록한다(취소는 음수). 같은 금액이 3분 안에 이미 있으면(지갑 자동화·카카오페이 알림) 건너뛴다.
 //! - **신한 앱 출금 알림**: 출금 금액이 `pay_to`가 신한은행인 체크리스트 회차(출금일 앞뒤 3일)의 합과 딱 맞으면 그 회차를 자동 체크한다.
 //!   맞는 조합이 없거나 둘 이상이면 아무것도 하지 않는다(잘못 체크하느니 안 하는 쪽).
 //! 알림 문구에 든 이름·계좌·대출번호는 저장하지 않는다(대출 끝자리만 쓴다).
@@ -17,6 +18,8 @@ pub enum Notice {
     LoanDue { bank: &'static str, loan_ref: String, due: NaiveDate, principal: Option<i64>, interest: Option<i64>, total: i64 },
     /// 신한 앱 출금 알림
     Withdrawal { amount: i64, /** 금액 뒤의 내용(받는 곳·거래 설명) */ desc: String, month: u32, day: u32 },
+    /// 카카오뱅크 체크카드 결제 알림("카드 결제 5,300원 체크카드(8153) | 가맹점"). 취소면 `cancel`.
+    CardPayment { amount: i64, merchant: String, card: String, cancel: bool },
 }
 
 /// 라벨 뒤의 첫 숫자(쉼표·통화 기호 건너뜀).
@@ -101,8 +104,40 @@ fn parse_withdrawal(text: &str) -> Option<Notice> {
     Some(Notice::Withdrawal { amount, desc, month: m as u32, day: d as u32 })
 }
 
+/// 카카오뱅크 체크카드 결제 알림. 제목·본문 어디에 있든 "카드 결제 … 원 … | 가맹점" 한 덩어리를 찾는다. 가맹점이 없으면 `가맹점 미확인`.
+fn parse_kakao_card(text: &str) -> Option<Notice> {
+    let label = "카드 결제";
+    let at = text.find(label)?;
+    let rest = &text[at + label.len()..];
+    let cancel = rest.trim_start().starts_with("취소");
+    let amount = number_after(text, label)?;
+    if amount <= 0 || !rest.contains('원') {
+        return None;
+    }
+    // 실제 알림은 제목 "카드 결제 21,100원" + 본문 "체크카드(8153) | 가맹점"으로 따로 온다(iOS가 가맹점을 잘라 보이기도 한다).
+    // 그래서 줄을 가리지 않고 라벨 뒤 전체에서 '|' 뒤(같은 줄 끝까지)를 가맹점으로, `체크카드(숫자)`를 카드로 읽는다.
+    let merchant = rest
+        .split_once('|')
+        .map(|(_, m)| m.lines().next().unwrap_or("").trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "가맹점 미확인".to_string());
+    let card = rest
+        .find("체크카드(")
+        .and_then(|i| {
+            let digits: String = rest[i + "체크카드(".len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            (!digits.is_empty()).then_some(digits)
+        })
+        .map_or_else(|| "카카오뱅크".to_string(), |d| format!("카카오뱅크 체크카드({d})"));
+    Some(Notice::CardPayment { amount, merchant, card, cancel })
+}
+
 /// 알림 원문을 읽는다. 모르는 형식이면 `None`.
 pub fn parse(text: &str) -> Option<Notice> {
+    if text.contains("카드 결제") && !text.trim_start().starts_with("출금") {
+        if let Some(n) = parse_kakao_card(text) {
+            return Some(n);
+        }
+    }
     if text.contains("광주은행") && text.contains("원리금 출금일은") {
         return parse_gwangju(text);
     }
@@ -205,6 +240,24 @@ pub async fn apply(pool: &SqlitePool, telegram: Option<&Telegram>, text: &str, n
                 }
             }
             Ok(Some(Outcome { kind: "loan_due", message, matched: title.into_iter().collect() }))
+        }
+        Notice::CardPayment { amount, merchant, card, cancel } => {
+            let signed = if cancel { -amount } else { amount };
+            // 지갑(애플페이) 자동화·카카오페이 알림과 같은 결제를 두 번 적지 않는다: 같은 금액이 3분 안에 이미 있으면 건너뛴다(가맹점 표기는 서로 다르다).
+            let recent: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = ? AND spent_at >= ? AND spent_at <= ?")
+                .bind(signed)
+                .bind((now - Duration::minutes(3)).format("%Y-%m-%d %H:%M:%S").to_string())
+                .bind((now + Duration::minutes(3)).format("%Y-%m-%d %H:%M:%S").to_string())
+                .fetch_one(pool)
+                .await?;
+            if recent > 0 {
+                return Ok(Some(Outcome { kind: "card_duplicate", message: String::new(), matched: vec![] }));
+            }
+            let rec = spend::record(pool, telegram, spend::NewSpend { merchant: &merchant, amount: signed, card: &card, spent_at: now, notify: true, check_duplicate: false }).await?;
+            match rec {
+                spend::Outcome::Recorded(r) => Ok(Some(Outcome { kind: "card_recorded", message: r.message, matched: vec![r.category] })),
+                spend::Outcome::Duplicate(_) => Ok(Some(Outcome { kind: "card_duplicate", message: String::new(), matched: vec![] })),
+            }
         }
         Notice::Withdrawal { amount, desc, month, day } => {
             let Some(date) = with_year(month, day, today) else { return Ok(Some(Outcome { kind: "ignored", message: "날짜를 읽을 수 없어요".into(), matched: vec![] })) };
@@ -319,5 +372,19 @@ mod tests {
         let today = NaiveDate::from_ymd_opt(2027, 1, 2).unwrap();
         assert_eq!(with_year(12, 31, today), NaiveDate::from_ymd_opt(2026, 12, 31));
         assert_eq!(with_year(1, 2, today), Some(today));
+    }
+
+    #[test]
+    fn kakao_card_payment_notice_is_read() {
+        let n = parse("카드 결제 5,300원 체크카드(8153) | 지에스(GS)25 구로지").unwrap();
+        assert_eq!(n, Notice::CardPayment { amount: 5300, merchant: "지에스(GS)25 구로지".into(), card: "카카오뱅크 체크카드(8153)".into(), cancel: false });
+        // 실제 알림 모양: 제목과 본문이 따로 온다(2026-12-12 캡처)
+        assert_eq!(
+            parse("카드 결제 21,100원\n체크카드(8153) | 변재영정신건강의학"),
+            Some(Notice::CardPayment { amount: 21100, merchant: "변재영정신건강의학".into(), card: "카카오뱅크 체크카드(8153)".into(), cancel: false })
+        );
+        assert!(matches!(parse("카드 결제 취소 5,300원 체크카드(8153) | 우지커피"), Some(Notice::CardPayment { cancel: true, amount: 5300, .. })));
+        // 신한 출금 알림과 섞이지 않는다
+        assert!(matches!(parse(SHINHAN), Some(Notice::Withdrawal { .. })));
     }
 }
