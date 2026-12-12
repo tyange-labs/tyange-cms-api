@@ -1106,10 +1106,14 @@ struct PlanLite {
 struct PlanItemLite {
     date: String,
     #[serde(default)]
+    title: String,
+    #[serde(default)]
     amount: i64,
     #[serde(default)]
     kind: String,
     repeat: Option<String>,
+    /// 출납 체크 대상(납부 확인으로 "예정 지출"에서 "나간 돈"으로 옮긴다).
+    checklist: Option<bool>,
 }
 
 /// 알림에 싣는 두 금액. 음수일 수 있다(예정 지출이 잔액을 넘을 때).
@@ -1145,8 +1149,19 @@ pub fn cycle_of(today: NaiveDate, start_day: i64) -> (NaiveDate, NaiveDate) {
     (start, NaiveDate::from_ymd_opt(ny, nm, d).expect("day 1..=28"))
 }
 
+/// 일정 한 회차. 체크 대상이면 `key`(`제목|일정 날짜`, 출납 체크리스트의 회차 키와 같다)가 있다.
+struct Occ {
+    date: NaiveDate,
+    amount: i64,
+    key: Option<String>,
+}
+
 /// 일정을 `[from, to)` 안의 (날짜, 부호 있는 금액)으로 펼친다. 매월 반복은 짧은 달에 말일로 당긴다.
 fn occurrences_lite(items: &[PlanItemLite], from: NaiveDate, to: NaiveDate) -> Vec<(NaiveDate, i64)> {
+    occurrences_keyed(items, from, to).into_iter().map(|o| (o.date, o.amount)).collect()
+}
+
+fn occurrences_keyed(items: &[PlanItemLite], from: NaiveDate, to: NaiveDate) -> Vec<Occ> {
     let mut out = Vec::new();
     for item in items {
         let Some(first) = ymd(&item.date) else { continue };
@@ -1155,9 +1170,11 @@ fn occurrences_lite(items: &[PlanItemLite], from: NaiveDate, to: NaiveDate) -> V
             "income" => item.amount.abs(),
             _ => 0,
         };
+        let checked = item.checklist == Some(true) && amount != 0;
+        let key = |d: NaiveDate| checked.then(|| format!("{}|{}", item.title, d));
         if item.repeat.as_deref() != Some("monthly") {
             if first >= from && first < to {
-                out.push((first, amount));
+                out.push(Occ { date: first, amount, key: key(first) });
             }
             continue;
         }
@@ -1169,7 +1186,7 @@ fn occurrences_lite(items: &[PlanItemLite], from: NaiveDate, to: NaiveDate) -> V
                 break;
             }
             if date >= from && date >= first {
-                out.push((date, amount));
+                out.push(Occ { date, amount, key: key(date) });
             }
             if m == 12 { y += 1; m = 1 } else { m += 1 }
         }
@@ -1277,16 +1294,23 @@ pub struct PlanView {
 }
 
 fn balance_from(plan_json: &str, spends: &[(DateTime<Utc>, i64)], today: NaiveDate) -> Option<Balance> {
-    plan_view_from(plan_json, spends, today).map(|v| v.balance)
+    plan_view_from(plan_json, spends, today, &Default::default()).map(|v| v.balance)
 }
 
-/// 순수 계산: 계획(JSON)·결제 목록·오늘로 `PlanView`를 구한다. 계획을 못 읽거나 기간이 이미 지났는데 기준 시각이 더 뒤면 `None`.
-fn plan_view_from(plan_json: &str, spends: &[(DateTime<Utc>, i64)], today: NaiveDate) -> Option<PlanView> {
-    let plan: PlanLite = serde_json::from_str(plan_json).ok()?;
-    let (start, end) = match (plan.period_start.as_deref().and_then(ymd), plan.period_end.as_deref().and_then(ymd)) {
+fn plan_period(plan: &PlanLite, today: NaiveDate) -> Option<(NaiveDate, NaiveDate)> {
+    Some(match (plan.period_start.as_deref().and_then(ymd), plan.period_end.as_deref().and_then(ymd)) {
         (Some(a), Some(b)) => (a, b.succ_opt()?),
         _ => cycle_of(today, plan.cycle_start_day),
-    };
+    })
+}
+
+/// 순수 계산: 계획(JSON)·결제 목록·오늘·**납부 확인된 회차 키**로 `PlanView`를 구한다. 계획을 못 읽거나 기간이 이미 지났는데 기준 시각이 더 뒤면 `None`.
+/// 출납 체크 대상 일정(`checklist: true`인 지출·수입)은 날짜가 아니라 **확인**으로 움직인다:
+/// 확인 전에는 날짜가 지났어도 "앞으로 나갈 돈"(내일 이후)으로 두고, 확인하면 "나간 돈"(날짜, 날짜가 아직 안 왔으면 오늘)으로 옮겨 지금 남은 돈에서 빠진다.
+/// 어느 쪽이든 기간 끝 예상 잔액은 같다. 체크 대상이 아닌 일정은 예전처럼 날짜가 오면 나간 것으로 본다.
+fn plan_view_from(plan_json: &str, spends: &[(DateTime<Utc>, i64)], today: NaiveDate, confirmed: &std::collections::HashSet<String>) -> Option<PlanView> {
+    let plan: PlanLite = serde_json::from_str(plan_json).ok()?;
+    let (start, end) = plan_period(&plan, today)?;
     let anchor = plan.balance_at.as_deref().and_then(|a| DateTime::parse_from_rfc3339(a).ok());
     let anchor_day = anchor.map(|a| a.with_timezone(&kst()).date_naive());
 
@@ -1301,11 +1325,24 @@ fn plan_view_from(plan_json: &str, spends: &[(DateTime<Utc>, i64)], today: Naive
         *paid.entry(day).or_default() += amount;
     }
     let mut planned: std::collections::BTreeMap<NaiveDate, i64> = Default::default();
-    for (date, amount) in occurrences_lite(&plan.items, start, end) {
-        if anchor_day.is_some_and(|a| date <= a) {
+    let tomorrow = today.succ_opt()?;
+    let last_day = end.pred_opt()?;
+    for o in occurrences_keyed(&plan.items, start, end) {
+        if anchor_day.is_some_and(|a| o.date <= a) {
             continue; // 센 날까지의 일정은 이미 잔액에 반영됐다고 본다
         }
-        *planned.entry(date).or_default() += amount;
+        match &o.key {
+            Some(k) if confirmed.contains(k) => {
+                let day = o.date.min(today);
+                let day = anchor_day.map_or(day, |a| day.max(a));
+                *paid.entry(day).or_default() -= o.amount; // 지출(음수)은 쓴 돈이 되고, 수입은 쓴 돈에서 빠진다
+            }
+            Some(_) => {
+                let day = o.date.max(tomorrow).min(last_day);
+                *planned.entry(day).or_default() += o.amount;
+            }
+            None => *planned.entry(o.date).or_default() += o.amount,
+        }
     }
 
     let mut balance = plan.kept;
@@ -1342,7 +1379,27 @@ pub async fn plan_view(pool: &SqlitePool, now: DateTime<Utc>) -> sqlx::Result<Op
             NaiveDateTime::parse_from_str(&at, "%Y-%m-%d %H:%M:%S").ok().map(|n| (Utc.from_utc_datetime(&n), amount))
         })
         .collect();
-    Ok(plan_view_from(&json, &spends, now.with_timezone(&kst()).date_naive()))
+    let today = now.with_timezone(&kst()).date_naive();
+    let confirmed = match serde_json::from_str::<PlanLite>(&json).ok().and_then(|p| plan_period(&p, today)) {
+        Some((start, end)) => confirmed_keys(pool, &json, start, end).await?,
+        None => Default::default(),
+    };
+    Ok(plan_view_from(&json, &spends, today, &confirmed))
+}
+
+/// 기간 안에서 납부 확인(체크)이 끝난 회차 키. 단순 방식은 체크 한 줄, 2인 승인 방식은 승인자 모두의 승인이 있어야 확인이다(출납 체크리스트와 같은 규칙).
+pub async fn confirmed_keys(pool: &SqlitePool, plan_json: &str, start: NaiveDate, end: NaiveDate) -> sqlx::Result<std::collections::HashSet<String>> {
+    let occ = checklist_occurrences(plan_json, start - chrono::Duration::days(10), end + chrono::Duration::days(10));
+    let keys: Vec<String> = occ.iter().map(|o| o.key.clone()).collect();
+    if keys.is_empty() {
+        return Ok(Default::default());
+    }
+    let approvals = check_approvals(pool, &keys).await?;
+    if !checklist_dual(pool).await? {
+        return Ok(keys.into_iter().filter(|k| approvals.get(k).is_some_and(|g| g.iter().any(|(a, _)| a == SINGLE_CHECK_ACTOR))).collect());
+    }
+    let approvers = approvers(pool).await?;
+    Ok(keys.into_iter().filter(|k| !approvers.is_empty() && approvers.iter().all(|a| approvals.get(k).is_some_and(|g| g.iter().any(|(actor, _)| actor == &a.key)))).collect())
 }
 
 // ───────────────────────── 영업일·미리 알림 ─────────────────────────
@@ -2251,5 +2308,45 @@ mod tests {
         // 재량 한 숫자가 없으면 예전 문구
         let old = build_message(&AlertInput { spendable: None, ..base });
         assert!(old.contains("안전하게 쓸 수 있는 돈 400,000원") && old.contains("(한도 없음)"), "{old}");
+    }
+
+    fn confirm_plan() -> String {
+        r#"{"cycle_start_day":10,"kept":500000,"balance_at":"2026-12-10T08:00:00+09:00","period_start":"2026-12-10","period_end":"2027-01-09","items":[
+            {"date":"2026-12-20","title":"보험","amount":-66577,"kind":"expense","repeat":"monthly","checklist":true},
+            {"date":"2026-12-26","title":"회비","amount":-1000,"kind":"expense","repeat":"monthly"}]}"#
+            .to_string()
+    }
+
+    #[test]
+    fn unconfirmed_checklist_expense_stays_upcoming_even_after_its_date() {
+        let none = Default::default();
+        // 12/21: 보험 날짜(12/20)가 지났어도 확인 전이라 지금 남은 돈은 그대로, 앞으로 나갈 돈에는 들어 있다.
+        let v = plan_view_from(&confirm_plan(), &[], day("2026-12-21"), &none).unwrap();
+        assert_eq!(v.balance.now, 500_000);
+        assert_eq!(v.balance.safe, 500_000 - 66_577 - 1_000);
+    }
+
+    #[test]
+    fn confirming_moves_the_payment_from_upcoming_to_spent_without_changing_the_end_balance() {
+        let none = Default::default();
+        let confirmed: std::collections::HashSet<String> = ["보험|2026-12-20".to_string()].into_iter().collect();
+        for today in ["2026-12-15", "2026-12-21"] {
+            let before = plan_view_from(&confirm_plan(), &[], day(today), &none).unwrap();
+            let after = plan_view_from(&confirm_plan(), &[], day(today), &confirmed).unwrap();
+            // 확인하면 나간 돈이 되어 지금 남은 돈이 줄고(오늘 기준), 기간 끝 예상(=safe의 끝)은 같다.
+            assert_eq!(after.balance.now, 500_000 - 66_577, "{today}");
+            assert_eq!(after.balance.safe, before.balance.safe, "{today}");
+        }
+        // 날짜가 되기 전에 미리 냈어도(12/15) 확인한 날부터 빠진다
+        let early = plan_view_from(&confirm_plan(), &[], day("2026-12-15"), &confirmed).unwrap();
+        assert_eq!(early.balance.now, 433_423);
+    }
+
+    #[test]
+    fn non_checklist_items_still_follow_their_date() {
+        let none = Default::default();
+        let v = plan_view_from(&confirm_plan(), &[], day("2026-12-27"), &none).unwrap();
+        // 회비(12/26)는 체크 대상이 아니라 날짜가 지나면 나간 것으로 본다. 보험은 확인 전이라 아직.
+        assert_eq!(v.balance.now, 500_000 - 1_000);
     }
 }

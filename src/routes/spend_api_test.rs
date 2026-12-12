@@ -1578,3 +1578,24 @@ async fn kakaobank_card_payment_notice_records_a_spend_once() {
     let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = -5300").fetch_one(&h.pool).await.unwrap();
     assert_eq!(n, 1);
 }
+
+#[tokio::test]
+async fn checking_a_fixed_payment_moves_it_out_of_upcoming_in_the_balance() {
+    let h = harness(None).await;
+    let now_kst = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).unwrap());
+    let day = |d: i64| (now_kst + chrono::Duration::days(d)).format("%Y-%m-%d").to_string();
+    let plan = json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 500_000, "holding": 0,
+        "period_start": day(-3), "period_end": day(20),
+        "balance_at": (now_kst - chrono::Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        "items": [{ "date": day(-1), "title": "보험", "amount": 66_577, "kind": "expense", "repeat": null, "checklist": true }] });
+    assert_eq!(h.admin_put("/spend/plan", plan).await.0, StatusCode::OK);
+    let now = chrono::Utc::now();
+    // 확인 전: 날짜(어제)가 지났어도 아직 앞으로 나갈 돈
+    let v = spend::plan_view(&h.pool, now).await.unwrap().unwrap();
+    assert_eq!((v.balance.now, v.balance.safe), (500_000, 433_423));
+    // 확인 후: 나간 돈이 되어 지금 남은 돈이 줄고, 예상(safe)은 그대로
+    let key = format!("보험|{}", day(-1));
+    spend::set_approval(&h.pool, &key, spend::SINGLE_CHECK_ACTOR, true).await.unwrap();
+    let v = spend::plan_view(&h.pool, now).await.unwrap().unwrap();
+    assert_eq!((v.balance.now, v.balance.safe), (433_423, 433_423));
+}
