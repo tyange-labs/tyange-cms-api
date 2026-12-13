@@ -1452,3 +1452,66 @@ async fn analysis_data_and_report_tools_round_trip() {
     let rec: Value = serde_json::from_str(&text).unwrap();
     assert!(rec["items"].as_array().is_some());
 }
+
+#[tokio::test]
+async fn sync_tools_set_balance_check_payments_and_reconcile() {
+    let h = harness().await;
+    let (access, _) = h.login().await;
+    let plan = json!({ "cycle_start_day": 10, "allowance_target": 0, "kept": 500_000, "holding": 0, "period_start": "2026-12-10", "period_end": "2027-01-09",
+        "balance_at": "2026-12-10T08:00:00+09:00",
+        "items": [{ "date": "2026-12-20", "title": "보험", "amount": -60_000, "kind": "expense", "repeat": "monthly", "checklist": true }] });
+    crate::spend::set_plan_json(&h.pool, &plan.to_string()).await.unwrap();
+
+    // 지금 남은 돈: dry_run은 비교만, 실제 호출은 바꾸고 이전 값을 돌려준다. 미래 시각·범위 밖 금액은 거절.
+    let (is_error, text) = h.call(&access, "set_current_balance", json!({ "amount": 420_000, "counted_at": "2026-12-13 09:00", "dry_run": true })).await;
+    assert!(!is_error, "{text}");
+    let dry: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((dry["previous_amount"].as_i64(), dry["difference"].as_i64()), (Some(500_000), Some(-80_000)));
+    let kept: i64 = query_scalar("SELECT CAST(json_extract(value, '$.kept') AS INTEGER) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(kept, 500_000, "dry_run은 바꾸지 않는다");
+    let (is_error, _) = h.call(&access, "set_current_balance", json!({ "amount": 420_000, "counted_at": "2999-01-01 09:00" })).await;
+    assert!(is_error);
+    let (is_error, _) = h.call(&access, "set_current_balance", json!({ "amount": -1 })).await;
+    assert!(is_error);
+    let (is_error, text) = h.call(&access, "set_current_balance", json!({ "amount": 420_000, "counted_at": "2026-12-13 09:00" })).await;
+    assert!(!is_error, "{text}");
+    let kept: i64 = query_scalar("SELECT CAST(json_extract(value, '$.kept') AS INTEGER) FROM spend_meta WHERE key = 'plan'").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(kept, 420_000);
+
+    // 납부 확인: 목록 → 확인 → 확인 상태 → 취소. 모르는 key는 거절.
+    let (_, text) = h.call(&access, "list_payment_checks", json!({ "from": "2026-12-01", "to": "2026-12-31" })).await;
+    let list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(list["payments"][0]["key"], "보험|2026-12-20");
+    assert_eq!(list["payments"][0]["confirmed"], false);
+    let (is_error, _) = h.call(&access, "check_payment", json!({ "key": "없는|2026-12-20" })).await;
+    assert!(is_error);
+    let (is_error, text) = h.call(&access, "check_payment", json!({ "key": "보험|2026-12-20" })).await;
+    assert!(!is_error, "{text}");
+    let (_, text) = h.call(&access, "list_payment_checks", json!({ "from": "2026-12-01", "to": "2026-12-31" })).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["payments"][0]["confirmed"], true);
+    let (_, _) = h.call(&access, "check_payment", json!({ "key": "보험|2026-12-20", "confirmed": false })).await;
+    let (_, text) = h.call(&access, "list_payment_checks", json!({ "from": "2026-12-01", "to": "2026-12-31" })).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["payments"][0]["confirmed"], false);
+
+    // 대조: 기록된 결제는 짝이 되고 없는 줄만 missing
+    let (_, _) = h.call(&access, "record_spend", json!({ "merchant": "가 가게", "amount": 3000, "spent_at": "2026-12-12 10:00" })).await;
+    let (is_error, text) = h
+        .call(&access, "reconcile_spends", json!({ "rows": [
+            { "at": "2026-12-12 10:01", "amount": 3000, "merchant": "가 가게" },
+            { "at": "2026-12-12 11:00", "amount": 7000, "merchant": "없는 결제" } ] }))
+        .await;
+    assert!(!is_error, "{text}");
+    let r: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(r["missing"][0]["merchant"], "없는 결제");
+    let (is_error, _) = h.call(&access, "reconcile_spends", json!({ "rows": [] })).await;
+    assert!(is_error);
+
+    // 재량 한 숫자
+    let (is_error, text) = h.call(&access, "set_flex_budget", json!({ "flex_budget": 120_000 })).await;
+    assert!(!is_error, "{text}");
+    assert_eq!(crate::spend::flex_budget(&h.pool).await.unwrap(), Some(120_000));
+    let (_, text) = h.call(&access, "set_flex_budget", json!({})).await;
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["previous"], 120_000);
+    assert_eq!(crate::spend::flex_budget(&h.pool).await.unwrap(), None);
+}
