@@ -1805,6 +1805,92 @@ pub async fn set_approval(pool: &SqlitePool, check_key: &str, actor: &str, appro
 }
 
 
+// ───────────── 거래내역 동기화(MCP) ─────────────
+// Gmail은 claude.ai의 Gmail 커넥터가 읽고, 읽어 낸 값을 서버에 반영하는 쪽만 여기서 한다: 지금 남은 돈 새로 세기, 납부 확인, 빠진 결제 찾기.
+
+pub const MAX_BALANCE: i64 = 1_000_000_000;
+
+/// 지금 남은 돈을 새로 센다: 계획의 `kept`와 `balance_at`(센 시각)을 바꾼다. 이전 (kept, balance_at)을 돌려준다. 계획이 없거나 읽을 수 없으면 `Err`.
+/// 센 시각 이전의 결제·일정은 이미 그 금액에 반영된 것으로 취급된다(화면·알림 계산과 같다).
+pub async fn set_current_balance(pool: &SqlitePool, amount: i64, counted_at: DateTime<FixedOffset>) -> Result<(i64, Option<String>), String> {
+    if !(0..=MAX_BALANCE).contains(&amount) {
+        return Err(format!("amount 는 0 이상 {MAX_BALANCE} 이하여야 합니다."));
+    }
+    let Some(json) = plan_json(pool).await.map_err(|e| e.to_string())? else { return Err("저장된 돈 계획이 없습니다.".into()) };
+    let mut plan: serde_json::Value = serde_json::from_str(&json).map_err(|_| "돈 계획을 읽을 수 없습니다.".to_string())?;
+    let obj = plan.as_object_mut().ok_or("돈 계획 형식이 올바르지 않습니다.")?;
+    let prev_kept = obj.get("kept").and_then(|v| v.as_i64()).unwrap_or(0);
+    let prev_at = obj.get("balance_at").and_then(|v| v.as_str()).map(str::to_string);
+    obj.insert("kept".into(), serde_json::json!(amount));
+    obj.insert("balance_at".into(), serde_json::json!(counted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false)));
+    set_plan_json(pool, &plan.to_string()).await.map_err(|e| e.to_string())?;
+    Ok((prev_kept, prev_at))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaymentCheck {
+    pub key: String,
+    pub title: String,
+    pub amount: i64,
+    pub nominal: NaiveDate,
+    pub actual: NaiveDate,
+    pub confirmed: bool,
+}
+
+/// `[from, to]`(실제 출금일) 안의 출납 체크 회차와 납부 확인 여부(출납 체크리스트·잔액 계산과 같은 판정).
+pub async fn payment_checks(pool: &SqlitePool, from: NaiveDate, to: NaiveDate) -> sqlx::Result<Vec<PaymentCheck>> {
+    let Some(json) = plan_json(pool).await? else { return Ok(Vec::new()) };
+    let occ = checklist_occurrences(&json, from, to);
+    let confirmed = confirmed_keys(pool, &json, from, to).await?;
+    Ok(occ.into_iter().map(|o| PaymentCheck { confirmed: confirmed.contains(&o.key), key: o.key, title: o.title, amount: o.amount, nominal: o.nominal, actual: o.actual }).collect())
+}
+
+/// 회차 하나의 납부 확인을 켜거나 끈다(단순 방식만 — 2인 승인 방식은 승인자 키가 필요해 화면에서 한다). 키는 `payment_checks`가 준 것이어야 한다.
+pub async fn check_payment(pool: &SqlitePool, key: &str, confirmed: bool, today: NaiveDate) -> Result<(), String> {
+    if checklist_dual(pool).await.map_err(|e| e.to_string())? {
+        return Err("2인 승인 방식이라 여기서는 확인할 수 없어요. 출납 체크리스트 화면에서 승인해 주세요.".into());
+    }
+    let known = payment_checks(pool, today - chrono::Duration::days(400), today + chrono::Duration::days(400)).await.map_err(|e| e.to_string())?;
+    if !known.iter().any(|c| c.key == key) {
+        return Err("그런 납부 회차가 없어요. list_payment_checks 가 준 key 를 그대로 쓰세요.".into());
+    }
+    set_approval(pool, key, SINGLE_CHECK_ACTOR, confirmed).await.map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct BankRow {
+    pub at: DateTime<Utc>,
+    /// 출금은 양수(지출), 환불·취소는 음수
+    pub amount: i64,
+    pub merchant: String,
+}
+
+/// 은행·카드 내역의 줄을 앱의 결제 기록(`spend_log`)과 맞춰 본다. 금액이 같고 시각이 `tolerance`분 안이면 같은 결제로 보고(한 기록은 한 번만), 짝이 없는 줄이 `missing`이다.
+pub async fn reconcile_spends(pool: &SqlitePool, rows: &[BankRow], tolerance_minutes: i64) -> sqlx::Result<(Vec<usize>, Vec<usize>)> {
+    let tol = chrono::Duration::minutes(tolerance_minutes);
+    let mut used: std::collections::HashSet<i64> = Default::default();
+    let (mut matched, mut missing) = (Vec::new(), Vec::new());
+    for (i, r) in rows.iter().enumerate() {
+        let found: Option<i64> = {
+            let cands: Vec<(i64,)> = query_as("SELECT spend_id FROM spend_log WHERE amount = ? AND spent_at >= ? AND spent_at <= ? ORDER BY spend_id")
+                .bind(r.amount)
+                .bind(utc_text(r.at - tol))
+                .bind(utc_text(r.at + tol))
+                .fetch_all(pool)
+                .await?;
+            cands.into_iter().map(|c| c.0).find(|id| !used.contains(id))
+        };
+        match found {
+            Some(id) => {
+                used.insert(id);
+                matched.push(i);
+            }
+            None => missing.push(i),
+        }
+    }
+    Ok((matched, missing))
+}
+
 // ───────────── 권한(자원:동작) ─────────────
 // 관리자(admin)·`dashboard` 키는 전부 가진다. `partner` 키는 관리자가 준 권한만 가진다. 권한 이름은 `자원:동작`이고
 // 서버가 엔드포인트마다 요구하며(`SpendApi::require`), 화면은 `GET /spend/permissions`로 받아 메뉴·블록·버튼에 쓴다.
@@ -2348,5 +2434,43 @@ mod tests {
         let v = plan_view_from(&confirm_plan(), &[], day("2026-12-27"), &none).unwrap();
         // 회비(12/26)는 체크 대상이 아니라 날짜가 지나면 나간 것으로 본다. 보험은 확인 전이라 아직.
         assert_eq!(v.balance.now, 500_000 - 1_000);
+    }
+
+    #[tokio::test]
+    async fn sync_helpers_set_balance_check_payments_and_reconcile() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        init_tables(&pool).await.unwrap();
+        // 계획이 없으면 거절
+        let at = DateTime::parse_from_rfc3339("2026-12-13T09:00:00+09:00").unwrap();
+        assert!(set_current_balance(&pool, 1000, at).await.is_err());
+        set_plan_json(&pool, &confirm_plan()).await.unwrap();
+        // 범위 밖 금액은 거절, 정상이면 kept·balance_at만 바뀌고 나머지는 보존
+        assert!(set_current_balance(&pool, -1, at).await.is_err());
+        let (prev, prev_at) = set_current_balance(&pool, 420_000, at).await.unwrap();
+        assert_eq!((prev, prev_at.as_deref()), (500_000, Some("2026-12-10T08:00:00+09:00")));
+        let json = plan_json(&pool).await.unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["kept"].as_i64(), v["balance_at"].as_str()), (Some(420_000), Some("2026-12-13T09:00:00+09:00")));
+        assert_eq!(v["items"].as_array().unwrap().len(), 2, "일정은 그대로");
+
+        // 납부 확인: 목록 → 확인 → 목록
+        let list = payment_checks(&pool, day("2026-12-01"), day("2026-12-31")).await.unwrap();
+        assert_eq!(list.iter().map(|c| (c.title.as_str(), c.confirmed)).collect::<Vec<_>>(), vec![("보험", false)]);
+        assert!(check_payment(&pool, "없는|2026-12-20", true, day("2026-12-13")).await.is_err());
+        check_payment(&pool, "보험|2026-12-20", true, day("2026-12-13")).await.unwrap();
+        assert!(payment_checks(&pool, day("2026-12-01"), day("2026-12-31")).await.unwrap()[0].confirmed);
+        check_payment(&pool, "보험|2026-12-20", false, day("2026-12-13")).await.unwrap();
+        assert!(!payment_checks(&pool, day("2026-12-01"), day("2026-12-31")).await.unwrap()[0].confirmed);
+
+        // 대조: 같은 금액·시각 ±3분은 같은 결제, 한 기록은 한 번만 짝이 된다
+        let t = Utc.with_ymd_and_hms(2026, 12, 12, 1, 1, 0).unwrap(); // 10:01 KST
+        insert_spend(&pool, t, "가 병원", 20_000, "체크카드", "의료").await.unwrap();
+        let rows = vec![
+            BankRow { at: t + chrono::Duration::seconds(30), amount: 20_000, merchant: "가 병원".into() },
+            BankRow { at: t + chrono::Duration::seconds(40), amount: 20_000, merchant: "같은 금액 한 번 더".into() },
+            BankRow { at: t, amount: 3_000, merchant: "없는 결제".into() },
+        ];
+        let (matched, missing) = reconcile_spends(&pool, &rows, 3).await.unwrap();
+        assert_eq!((matched, missing), (vec![0], vec![1, 2]));
     }
 }

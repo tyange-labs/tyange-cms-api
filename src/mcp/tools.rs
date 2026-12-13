@@ -211,6 +211,56 @@ pub struct SetSpendLimitArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetCurrentBalanceArgs {
+    /// 지금 가진 돈의 합(원, 0 이상). 신한·카카오뱅크처럼 쓰는 계좌들의 잔액을 더한 값.
+    pub amount: i64,
+    /// 이 금액을 센 시각(한국 시간) `YYYY-MM-DD HH:MM`. 거래내역서의 마지막 거래 시각이나 잔액을 본 시각. 없으면 지금. 미래는 안 된다. 이 시각 이전의 결제·일정은 이미 금액에 반영된 것으로 본다.
+    pub counted_at: Option<String>,
+    /// true면 바꾸지 않고 이전 값과 비교만 한다(기본 false).
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListPaymentChecksArgs {
+    /// 실제 출금일 범위 시작 `YYYY-MM-DD`. 없으면 오늘−45일.
+    pub from: Option<String>,
+    /// 범위 끝(포함). 없으면 오늘+45일.
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CheckPaymentArgs {
+    /// list_payment_checks 가 준 key(`제목|일정 날짜`)를 그대로.
+    pub key: String,
+    /// 납부 확인(true, 기본) 또는 확인 취소(false).
+    pub confirmed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReconcileRow {
+    /// 거래 시각(한국 시간) `YYYY-MM-DD HH:MM` 또는 `YYYY-MM-DD HH:MM:SS`.
+    pub at: String,
+    /// 금액(원). 출금·결제는 양수, 취소·환불은 음수.
+    pub amount: i64,
+    /// 가맹점·내용(답에 그대로 돌려준다).
+    pub merchant: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ReconcileSpendsArgs {
+    /// 은행·카드 내역에서 읽은 결제 줄들(최대 300). 본인 계좌 간 이체는 빼고 보낸다.
+    pub rows: Vec<ReconcileRow>,
+    /// 같은 결제로 보는 시각 오차(분, 기본 3, 최대 30).
+    pub tolerance_minutes: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SetFlexBudgetArgs {
+    /// 재량 한 숫자(월 예산, 원, 1 이상). 보내지 않으면 없앤다.
+    pub flex_budget: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AddSpendRuleArgs {
     /// 가맹점명에 들어 있으면 맞는 글자(대소문자 무시). 예: `씨유`. 여러 규칙이 맞으면 가장 긴 키워드가 이긴다.
     pub keyword: String,
@@ -1043,6 +1093,125 @@ impl CmsTools {
     }
 
     #[tool(
+        description = "지금 가진 돈(계좌 잔액의 합)을 새로 센 값으로 앱의 '지금 남은 돈'을 바꾼다. 은행 거래내역서·앱 화면에서 읽은 잔액을 합쳐 amount 로, 그 잔액의 시각을 counted_at 으로 준다. 센 시각 이전의 결제·일정은 이미 반영된 것으로 취급된다. 이전 값을 함께 돌려주니 dry_run:true 로 먼저 비교해 사용자에게 보여 주고, 사용자가 맞다고 한 뒤에 쓴다(운영 계획을 바꾼다).",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn set_current_balance(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(args): Parameters<SetCurrentBalanceArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let now = chrono::Utc::now();
+        let kst = chrono::FixedOffset::east_opt(9 * 3600).expect("valid offset");
+        let at = match args.counted_at.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(raw) => match spend::parse_spent_at(raw) {
+                Some(t) if t <= now + chrono::Duration::minutes(5) => t.with_timezone(&kst),
+                Some(_) => return Ok(fail("counted_at 은 미래일 수 없습니다.")),
+                None => return Ok(fail("counted_at 은 `YYYY-MM-DD HH:MM`(한국 시간) 형식이어야 합니다.")),
+            },
+            None => now.with_timezone(&kst),
+        };
+        if !(0..=spend::MAX_BALANCE).contains(&args.amount) {
+            return Ok(fail(format!("amount 는 0 이상 {} 이하여야 합니다.", spend::MAX_BALANCE)));
+        }
+        if args.dry_run.unwrap_or(false) {
+            let Some(json) = spend::plan_json(&self.state.db).await.map_err(internal)? else { return Ok(fail("저장된 돈 계획이 없습니다.")) };
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
+            return Ok(ok_json(serde_json::json!({
+                "dry_run": true,
+                "previous_amount": v["kept"].as_i64(),
+                "previous_counted_at": v["balance_at"].as_str(),
+                "new_amount": args.amount,
+                "new_counted_at": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+                "difference": args.amount - v["kept"].as_i64().unwrap_or(0),
+            })));
+        }
+        match spend::set_current_balance(&self.state.db, args.amount, at).await {
+            Ok((prev, prev_at)) => {
+                if let Ok(user) = user_of(&parts) {
+                    let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+                    spend::audit(&self.state.db, &format!("MCP {actor}"), "지금 남은 돈 갱신", "금액 새로 셈").await;
+                }
+                Ok(ok_json(serde_json::json!({ "amount": args.amount, "counted_at": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, false), "previous_amount": prev, "previous_counted_at": prev_at })))
+            }
+            Err(message) => Ok(fail(message)),
+        }
+    }
+
+    #[tool(
+        description = "출납 체크 대상 회차(보험료·원리금 같은 정기 출금)와 납부 확인 여부를 날짜순으로 돌려준다. 각 회차의 key 는 check_payment 에 그대로 쓴다. 거래내역에서 이미 나간 것을 찾으면 그 회차를 확인(check_payment)하면 된다.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_payment_checks(&self, Parameters(args): Parameters<ListPaymentChecksArgs>) -> Result<CallToolResult, ErrorData> {
+        let today = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("valid offset")).date_naive();
+        let parse = |s: &Option<String>| s.as_deref().and_then(|t| chrono::NaiveDate::parse_from_str(t.trim(), "%Y-%m-%d").ok());
+        let from = parse(&args.from).unwrap_or(today - chrono::Duration::days(45));
+        let to = parse(&args.to).unwrap_or(today + chrono::Duration::days(45));
+        if from > to || (to - from).num_days() > 400 {
+            return Ok(fail("from·to 는 YYYY-MM-DD 이고 from ≤ to, 범위는 400일 이하여야 합니다."));
+        }
+        let list = spend::payment_checks(&self.state.db, from, to).await.map_err(internal)?;
+        let items: Vec<_> = list.into_iter().map(|c| serde_json::json!({ "key": c.key, "title": c.title, "amount": c.amount, "due": c.actual.to_string(), "scheduled": c.nominal.to_string(), "confirmed": c.confirmed })).collect();
+        Ok(ok_json(serde_json::json!({ "payments": items })))
+    }
+
+    #[tool(
+        description = "출납 체크 회차 하나의 납부 확인을 켜거나(confirmed 생략·true) 끈다(false). key 는 list_payment_checks 가 준 값. 확인하면 그 돈이 '예정 지출'에서 '나간 돈'으로 옮겨져 지금 남은 돈에서 빠진다(기간 끝 예상 잔액은 같다). 거래내역에서 실제 출금을 확인했거나 사용자가 냈다고 했을 때만 쓴다. 2인 승인 방식이면 거절한다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn check_payment(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<CheckPaymentArgs>) -> Result<CallToolResult, ErrorData> {
+        let today = chrono::Utc::now().with_timezone(&chrono::FixedOffset::east_opt(9 * 3600).expect("valid offset")).date_naive();
+        let confirmed = args.confirmed.unwrap_or(true);
+        match spend::check_payment(&self.state.db, args.key.trim(), confirmed, today).await {
+            Ok(()) => {
+                if let Ok(user) = user_of(&parts) {
+                    let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+                    spend::audit(&self.state.db, &format!("MCP {actor}"), if confirmed { "납부 확인" } else { "납부 확인 취소" }, args.key.split('|').next().unwrap_or("")).await;
+                }
+                Ok(ok_json(serde_json::json!({ "key": args.key, "confirmed": confirmed })))
+            }
+            Err(message) => Ok(fail(message)),
+        }
+    }
+
+    #[tool(
+        description = "은행·카드 거래내역에서 읽은 결제 줄들을 앱의 결제 기록과 맞춰 본다(읽기 전용). 금액이 같고 시각이 tolerance_minutes(기본 3분) 안이면 같은 결제로 보고, 짝이 없는 줄을 missing 으로 돌려준다. missing 은 사용자에게 보여 주고 확인을 받은 뒤 record_spends 로 등록한다. 본인 계좌 간 이체는 rows 에서 뺀다.",
+        annotations(read_only_hint = true)
+    )]
+    async fn reconcile_spends(&self, Parameters(args): Parameters<ReconcileSpendsArgs>) -> Result<CallToolResult, ErrorData> {
+        if args.rows.is_empty() || args.rows.len() > 300 {
+            return Ok(fail("rows 는 1~300개여야 합니다."));
+        }
+        let tol = args.tolerance_minutes.unwrap_or(3).clamp(0, 30);
+        let mut rows = Vec::with_capacity(args.rows.len());
+        for r in &args.rows {
+            let Some(at) = spend::parse_spent_at(&r.at) else { return Ok(fail(format!("시각을 읽을 수 없습니다: {}", r.at))) };
+            rows.push(spend::BankRow { at, amount: r.amount, merchant: r.merchant.clone().unwrap_or_default() });
+        }
+        let (matched, missing) = spend::reconcile_spends(&self.state.db, &rows, tol).await.map_err(internal)?;
+        let show = |idx: &Vec<usize>| -> Vec<serde_json::Value> { idx.iter().map(|i| serde_json::json!({ "at": args.rows[*i].at, "amount": args.rows[*i].amount, "merchant": rows[*i].merchant })).collect() };
+        Ok(ok_json(serde_json::json!({ "matched": matched.len(), "missing": show(&missing), "tolerance_minutes": tol })))
+    }
+
+    #[tool(
+        description = "재량 한 숫자(필수가 아닌 카테고리 전체를 합친 월 예산)를 정하거나(flex_budget, 원) 없앤다(생략). 이전 값을 돌려준다. 사용자가 금액을 분명히 말했을 때만 쓴다.",
+        annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn set_flex_budget(&self, Extension(parts): Extension<Parts>, Parameters(args): Parameters<SetFlexBudgetArgs>) -> Result<CallToolResult, ErrorData> {
+        if let Some(v) = args.flex_budget {
+            if !(1..=spend::MAX_MONTHLY_LIMIT).contains(&v) {
+                return Ok(fail("flex_budget 은 1 이상의 원 단위 정수여야 합니다."));
+            }
+        }
+        let before = spend::set_flex_budget(&self.state.db, args.flex_budget).await.map_err(internal)?;
+        if let Ok(user) = user_of(&parts) {
+            let actor = spend::actor_label(&self.state.db, &user.user_id, user.api_key_id).await;
+            spend::audit(&self.state.db, &format!("MCP {actor}"), "재량 예산 저장", if args.flex_budget.is_some() { "재량 한 숫자 변경" } else { "재량 한 숫자 해제" }).await;
+        }
+        Ok(ok_json(serde_json::json!({ "flex_budget": args.flex_budget, "previous": before })))
+    }
+
+    #[tool(
         description = "소비 카테고리의 월 예산(고정 금액)을 정하거나 바꾼다. monthly_limit(원)를 생략하면 한도를 없앤다. 이전 고정 금액을 돌려준다. 이미 기록된 결제의 카테고리는 바뀌지 않고, 이후 알림부터 새 한도로 비교한다. 사용자가 금액을 분명히 말했을 때만 쓴다.",
         annotations(read_only_hint = false, destructive_hint = false, idempotent_hint = true)
     )]
@@ -1194,7 +1363,7 @@ impl ServerHandler for CmsTools {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("tyange-cms", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·일괄 입력·조회·삭제·월 요약·한도·분류 규칙), 결제 기록 전용 API 키 발급·조회·폐기를 한다. 소비 알림 캡처 이미지가 오면 가맹점·금액·시각을 읽어 record_spend/record_spends 로 등록한다(승인취소·환불은 등록하지 않는다). 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
+            "tyange 블로그 CMS. 글 목록·조회·작성·수정·공개 전환·삭제, 포트폴리오(tyange-dev) 섹션 조회·수정, 소비 기록(결제 입력·일괄 입력·조회·삭제·월 요약·한도·분류 규칙), 결제 기록 전용 API 키 발급·조회·폐기를 한다. 소비 알림 캡처 이미지가 오면 가맹점·금액·시각을 읽어 record_spend/record_spends 로 등록한다(승인취소·환불은 등록하지 않는다). 거래내역 동기화(Claude Code가 아닌 곳에서도): Gmail 커넥터로 최신 은행·카드 거래내역(카카오뱅크·신한 등)을 읽고(암호화된 첨부는 사용자가 비밀번호를 줘야 하고, 열 수 없으면 앱 화면 캡처나 사용자가 불러 주는 잔액·내역을 쓴다), 이 서버로 반영한다: reconcile_spends 로 앱에 없는 결제를 찾아 record_spends 로 등록, list_payment_checks·check_payment 로 이미 나간 정기 출금을 납부 확인, set_current_balance 로 계좌 잔액의 합을 지금 남은 돈으로(dry_run 으로 비교해 사용자가 맞다고 한 뒤). 쓰기 전에는 무엇을 바꿀지 사용자에게 알리고 확인을 받는다. 새 글은 사용자가 공개하라고 하지 않는 한 draft 로 올린다. 포트폴리오는 섹션을 먼저 읽고 고친 전체를 보낸다.",
         )
     }
 }
