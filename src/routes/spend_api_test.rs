@@ -1599,3 +1599,28 @@ async fn checking_a_fixed_payment_moves_it_out_of_upcoming_in_the_balance() {
     let v = spend::plan_view(&h.pool, now).await.unwrap().unwrap();
     assert_eq!((v.balance.now, v.balance.safe), (440_000, 440_000));
 }
+
+#[tokio::test]
+async fn kakaopay_record_replaces_the_bank_card_notice_of_the_same_payment() {
+    let h = notice_harness().await;
+    let key = h.create_key("spend").await;
+    // 카카오뱅크 알림이 먼저 와서 기록됨
+    let (_, first) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "카드 결제 3,600원", "text": "체크카드(1234) | 가 카페 본점" }))).await;
+    assert_eq!(first["data"]["kind"], "card_recorded");
+    // 같은 결제의 카카오페이 기록이 뒤따르면 카드 줄은 지워지고 카카오페이 한 줄만 남는다
+    let (status, _) = h.spend(&key, json!({ "amount": 3600, "merchant": "가카페본점", "card": "카카오페이" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT card FROM spend_log WHERE amount = 3600").fetch_all(&h.pool).await.unwrap();
+    assert_eq!(rows, vec![("카카오페이".to_string(),)]);
+    // 카카오페이가 먼저면 뒤늦은 카카오뱅크 알림은 무시된다
+    let (_, later) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "카드 결제 3,600원", "text": "체크카드(1234) | 가 카페 본점" }))).await;
+    assert_eq!(later["data"]["kind"], "card_duplicate");
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = 3600").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 1);
+    // 금액이 다르면 지우지 않는다
+    let (_, other) = h.call("post", "/spend/notice", &key, Some(json!({ "title": "카드 결제 7,000원", "text": "체크카드(1234) | 가 편의점" }))).await;
+    assert_eq!(other["data"]["kind"], "card_recorded");
+    h.spend(&key, json!({ "amount": 3600, "merchant": "다른곳", "card": "카카오페이" })).await;
+    let n: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = 7000").fetch_one(&h.pool).await.unwrap();
+    assert_eq!(n, 1);
+}
