@@ -641,6 +641,8 @@ pub async fn month_limit(pool: &SqlitePool, category: &str) -> sqlx::Result<Opti
 
 /// 같은 가맹점·금액이 이 시간(분) 안에 이미 있으면 중복 후보로 본다.
 pub const DUPLICATE_WINDOW_MINUTES: i64 = 10;
+/// 카카오페이 알림 단축어가 쓰는 카드 이름(카카오뱅크 체크카드 알림보다 우선한다).
+pub const KAKAOPAY_CARD: &str = "카카오페이";
 /// 지금보다 이만큼(분) 넘게 미래인 결제 시각은 받지 않는다(시계 오차 여유).
 const FUTURE_TOLERANCE_MINUTES: i64 = 5;
 
@@ -738,6 +740,18 @@ pub async fn record(
                 amount,
             }));
         }
+    }
+
+    // 카카오페이 알림이 우선이다: 같은 결제를 카카오뱅크 체크카드 알림이 먼저 적었으면 그 줄을 지우고 카카오페이 기록으로 대신한다.
+    if new.card == KAKAOPAY_CARD {
+        let from = utc_text(new.spent_at - chrono::Duration::minutes(3));
+        let to = utc_text(new.spent_at + chrono::Duration::minutes(3));
+        query("DELETE FROM spend_log WHERE amount = ? AND card LIKE '카카오뱅크 체크카드%' AND spent_at >= ? AND spent_at <= ?")
+            .bind(new.amount)
+            .bind(from)
+            .bind(to)
+            .execute(pool)
+            .await?;
     }
 
     let rules = load_rules(pool).await?;
