@@ -243,21 +243,19 @@ pub async fn apply(pool: &SqlitePool, telegram: Option<&Telegram>, text: &str, n
         }
         Notice::CardPayment { amount, merchant, card, cancel } => {
             let signed = if cancel { -amount } else { amount };
-            // 지갑(애플페이) 자동화·카카오페이 알림과 같은 결제를 두 번 적지 않는다: 같은 금액이 3분 안에 이미 있으면 건너뛴다(가맹점 표기는 서로 다르다).
-            let recent: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = ? AND spent_at >= ? AND spent_at <= ?")
-                .bind(signed)
-                .bind((now - Duration::minutes(3)).format("%Y-%m-%d %H:%M:%S").to_string())
-                .bind((now + Duration::minutes(3)).format("%Y-%m-%d %H:%M:%S").to_string())
-                .fetch_one(pool)
-                .await?;
-            if recent > 0 {
-                return Ok(Some(Outcome { kind: "card_duplicate", message: String::new(), matched: vec![] }));
+            // 카카오페이 알림이 우선이다. 같은 결제의 카카오페이 알림이 곧 올 수 있으므로 잠깐 기다렸다가 적는다
+            // (먼저 적고 알리면 같은 결제 알림이 두 번 간다). 그 사이 같은 금액이 이미 적혔으면 건너뛴다.
+            if CARD_NOTICE_DELAY_SECS > 0 {
+                let (pool, telegram) = (pool.clone(), telegram.cloned());
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(CARD_NOTICE_DELAY_SECS)).await;
+                    if let Err(e) = record_card(&pool, telegram.as_ref(), signed, &merchant, &card, now).await {
+                        eprintln!("[spend] 카드 알림 기록 실패: {e}");
+                    }
+                });
+                return Ok(Some(Outcome { kind: "card_pending", message: String::new(), matched: vec![] }));
             }
-            let rec = spend::record(pool, telegram, spend::NewSpend { merchant: &merchant, amount: signed, card: &card, spent_at: now, notify: true, check_duplicate: false }).await?;
-            match rec {
-                spend::Outcome::Recorded(r) => Ok(Some(Outcome { kind: "card_recorded", message: r.message, matched: vec![r.category] })),
-                spend::Outcome::Duplicate(_) => Ok(Some(Outcome { kind: "card_duplicate", message: String::new(), matched: vec![] })),
-            }
+            Ok(Some(record_card(pool, telegram, signed, &merchant, &card, now).await?))
         }
         Notice::Withdrawal { amount, desc, month, day } => {
             let Some(date) = with_year(month, day, today) else { return Ok(Some(Outcome { kind: "ignored", message: "날짜를 읽을 수 없어요".into(), matched: vec![] })) };
@@ -387,4 +385,25 @@ mod tests {
         // 신한 출금 알림과 섞이지 않는다
         assert!(matches!(parse(SHINHAN), Some(Notice::Withdrawal { .. })));
     }
+}
+
+/// 카카오뱅크 체크카드 알림이 카카오페이 알림을 기다리는 시간(초). 테스트에서는 기다리지 않는다.
+const CARD_NOTICE_DELAY_SECS: u64 = if cfg!(test) { 0 } else { 40 };
+
+/// 지갑(애플페이) 자동화·카카오페이 알림과 같은 결제를 두 번 적지 않는다: 같은 금액이 3분 안에 이미 있으면 건너뛴다(가맹점 표기는 서로 다르다).
+async fn record_card(pool: &SqlitePool, telegram: Option<&Telegram>, signed: i64, merchant: &str, card: &str, now: DateTime<Utc>) -> sqlx::Result<Outcome> {
+    let recent: i64 = query_scalar("SELECT COUNT(*) FROM spend_log WHERE amount = ? AND spent_at >= ? AND spent_at <= ?")
+        .bind(signed)
+        .bind((now - Duration::minutes(3)).format("%Y-%m-%d %H:%M:%S").to_string())
+        .bind((now + Duration::minutes(3)).format("%Y-%m-%d %H:%M:%S").to_string())
+        .fetch_one(pool)
+        .await?;
+    if recent > 0 {
+        return Ok(Outcome { kind: "card_duplicate", message: String::new(), matched: vec![] });
+    }
+    let rec = spend::record(pool, telegram, spend::NewSpend { merchant, amount: signed, card, spent_at: now, notify: true, check_duplicate: false }).await?;
+    Ok(match rec {
+        spend::Outcome::Recorded(r) => Outcome { kind: "card_recorded", message: r.message, matched: vec![r.category] },
+        spend::Outcome::Duplicate(_) => Outcome { kind: "card_duplicate", message: String::new(), matched: vec![] },
+    })
 }
